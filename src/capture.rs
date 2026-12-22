@@ -1191,6 +1191,9 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                         remember_place(&conn, server.virtual_place_path()).await;
                     }
                     session.stop().await;
+                    if stream.in_points {
+                        refresh_rects(&conn).await;
+                    }
                 }
             }
             RecReq::Shell(s) => shell = Some(s),
@@ -1277,8 +1280,11 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                             continue;
                         }
                         let old = shown.lock().unwrap().replace((Arc::new(session), stream));
-                        if let Some((session, _)) = old {
+                        if let Some((session, old)) = old {
                             session.stop().await;
+                            if old.in_points {
+                                refresh_rects(&conn).await;
+                            }
                         }
                         if let (Some((id, m, before)), Some(s)) = (stage, &shell) {
                             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1330,6 +1336,29 @@ fn new_virtual(monitors: Vec<crate::mutter::Monitor>, pixels: (i32, i32), before
     monitors.into_iter().find(|x| x.connector.starts_with("Meta-") && (x.rect.2, x.rect.3) == pixels && !before.contains(x))
 }
 
+/// When this host last changed the monitor layout (a virtual monitor placed or stopped): a look at
+/// the layout begun before then is out of date.
+static LAYOUT_SET: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// Whether a look at the layout begun at `read_at` is still the layout.
+fn layout_current(read_at: Instant) -> bool {
+    LAYOUT_SET.lock().unwrap().is_none_or(|set| read_at >= set)
+}
+
+/// The Desktop's and the virtual monitor's rectangles read again, after this host changed the
+/// layout (the real monitors move as a virtual one left of them comes or goes).
+async fn refresh_rects(conn: &ashpd::zbus::Connection) {
+    *LAYOUT_SET.lock().unwrap() = Some(Instant::now());
+    let monitors = crate::mutter::monitors(conn).await.unwrap_or_default();
+    if let Ok(main) = desktop_connector(conn).await
+        && let Some(m) = monitors.iter().find(|m| m.connector == main) {
+        *DESKTOP_RECT.lock().unwrap() = Some(m.rect);
+    }
+    if let Some(ours) = VIRTUAL_CONNECTOR.lock().unwrap().as_deref() {
+        *VIRTUAL_RECT.lock().unwrap() = monitors.iter().find(|m| m.connector == ours).map(|m| m.rect);
+    }
+}
+
 /// The virtual monitors there now (before a new one is made: it is the one not among them).
 async fn virtual_monitors(conn: &ashpd::zbus::Connection) -> Vec<crate::mutter::Monitor> {
     crate::mutter::monitors(conn).await.unwrap_or_default().into_iter().filter(|m| m.connector.starts_with("Meta-")).collect()
@@ -1348,6 +1377,7 @@ async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize, before: Ve
         }
         let monitors = crate::mutter::monitors(&conn).await.unwrap_or_default();
         let Some(new) = new_virtual(monitors, (m.width, m.height), &before) else { continue };
+        *LAYOUT_SET.lock().unwrap() = Some(Instant::now());
         let rect = match crate::mutter::place_virtual(&conn, &new.connector, 2.0, place.as_ref()).await {
             Ok((r, scale)) => {
                 println!("Virtual monitor: {}, {}×{} pt at {} Hz, at {},{}{}.", new.connector, r.2, r.3, m.hz, r.0, r.1,
@@ -1361,6 +1391,7 @@ async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize, before: Ve
         };
         *VIRTUAL_RECT.lock().unwrap() = Some(rect);
         *VIRTUAL_CONNECTOR.lock().unwrap() = Some(new.connector);
+        refresh_rects(&conn).await;
         return Some(rect);
     }
     println!("Virtual monitor: it did not appear within 5 s.");
@@ -1688,9 +1719,12 @@ async fn watch_windows(server: Server, shell: crate::shell::Client, conn: ashpd:
         }
         // The monitors, looked at on every change and every 2 s (one could be plugged in).
         // The Virtual Desktop's own monitor is a stop of its own, never a display.
+        let read_at = Instant::now();
         let mut monitors = crate::mutter::monitors(&conn).await.unwrap_or_default();
-        // The virtual monitor moves as the layout around it changes (or is moved in Settings).
-        if let Some(ours) = VIRTUAL_CONNECTOR.lock().unwrap().as_deref() {
+        // The virtual monitor moves as the layout around it changes (or is moved in Settings); a
+        // look begun before this host changed the layout itself is left out.
+        if let Some(ours) = VIRTUAL_CONNECTOR.lock().unwrap().as_deref()
+            && layout_current(read_at) {
             *VIRTUAL_RECT.lock().unwrap() = monitors.iter().find(|m| m.connector == ours).map(|m| m.rect);
         }
         monitors.retain(|m| !m.connector.starts_with("Meta-"));
@@ -1702,7 +1736,9 @@ async fn watch_windows(server: Server, shell: crate::shell::Client, conn: ashpd:
         // The layout and the main monitor are two looks, a moment apart: while a monitor comes or
         // goes they can disagree (the main one not in the layout yet), then this round waits.
         if monitors.iter().any(|m| m.connector == desktop) {
-            *DESKTOP_RECT.lock().unwrap() = monitors.iter().find(|m| m.connector == desktop).map(|m| m.rect);
+            if layout_current(read_at) {
+                *DESKTOP_RECT.lock().unwrap() = monitors.iter().find(|m| m.connector == desktop).map(|m| m.rect);
+            }
             let stops = crate::mutter::desktop_stops(&monitors, &desktop)
                 .into_iter()
                 .map(|m| ((m.connector != desktop).then(|| display_id(&m.connector)), m.name))
@@ -2089,6 +2125,15 @@ async fn perform(sink: &InputSink, action: &Action) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_look_at_the_layout_from_before_the_host_changed_it_is_left_out() {
+        use std::time::{Duration, Instant};
+        let early = Instant::now();
+        *super::LAYOUT_SET.lock().unwrap() = Some(early + Duration::from_millis(10));
+        assert!(!super::layout_current(early), "read before the placement: stale");
+        assert!(super::layout_current(early + Duration::from_millis(20)));
+    }
+
     #[test]
     fn the_new_virtual_monitor_is_not_the_one_it_replaces() {
         let mon = |c: &str, rect| crate::mutter::Monitor { connector: c.into(), name: c.into(), rect };
