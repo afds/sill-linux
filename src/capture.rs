@@ -2119,6 +2119,9 @@ fn points_per_pixel(stream: &crate::mutter::Stream, captured: Option<(f64, f64)>
     }
 }
 
+/// A scroll's share of the finger's way, once in points: 1:1 felt quick on the iPad.
+const SCROLL_SPEED: f64 = 0.75;
+
 /// Scrolls are worked out in the captured picture's pixels and GNOME takes them in logical pixels
 /// (points): a monitor or window at scale 2 would scroll twice the finger's way.
 fn scroll_scale(stream: &crate::mutter::Stream, captured: Option<(f64, f64)>, placed: Option<(i32, i32, i32, i32)>) -> f64 {
@@ -2160,7 +2163,7 @@ async fn perform(sink: &InputSink, action: &Action) -> Result<()> {
                 Action::RelMotion { dx, dy } => session.motion_relative(dx, dy).await,
                 Action::Button { button, pressed } => session.button(button, pressed).await,
                 Action::Axis { dx, dy } => {
-                    let k = scroll_scale(&stream, captured_size(), *VIRTUAL_RECT.lock().unwrap());
+                    let k = scroll_scale(&stream, captured_size(), *VIRTUAL_RECT.lock().unwrap()) * SCROLL_SPEED;
                     session.axis(dx * k, dy * k, AXIS_SOURCE_FINGER).await
                 }
                 Action::AxisStop => session.axis(0.0, 0.0, AXIS_SOURCE_FINGER | AXIS_FINISH).await,
