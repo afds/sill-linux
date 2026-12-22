@@ -123,6 +123,9 @@ pub enum Ended {
     Failed(String),
 }
 
+/// Why a window cannot be staged (Virtual Display), as the device's panel shows it.
+const STAGE_NOTE: &str = "Needs GNOME's own screen-cast API and the sill-linux GNOME Shell extension.";
+
 /// The Virtual Desktop's id among the Desktop's stops: a display's (the top bit), never a monitor's
 /// (their ids keep bit 62 clear).
 pub const VIRTUAL_DESKTOP: u64 = 1 << 63 | 1 << 62;
@@ -262,6 +265,8 @@ struct State {
     virtual_available: bool,
     /// The size the Virtual Desktop was last made (or asked) at.
     virtual_made: Option<VirtualSize>,
+    /// The extension runs with GNOME's own API: a streamed window can be staged (Virtual Display).
+    stage_available: bool,
     /// The stop the Desktop shows, or comes back to while a window streams.
     stop: usize,
     /// Who moves this machine's pointer (kind 26).
@@ -320,6 +325,7 @@ impl Server {
                 monitor_stops: Vec::new(),
                 virtual_available: false,
                 virtual_made: None,
+                stage_available: false,
                 stop: 0,
             })),
             control,
@@ -381,7 +387,7 @@ impl Server {
                 height: h,
                 fps: apply.fps,
                 mbps: (apply.bitrate as f64 / 1e6).round() as i64,
-                on_virtual_display: false,
+                on_virtual_display: Self::staged(st),
             }),
         };
         let virtual_desktop = st.virtual_available.then(|| {
@@ -394,7 +400,8 @@ impl Server {
                 hz: Some(size.hz as i64),
             }
         });
-        let mut state = settings::state(&st.settings, st.software_encoder, st.sound, stream, answering, virtual_desktop);
+        let stage = if st.stage_available { Ok(()) } else { Err(STAGE_NOTE.to_string()) };
+        let mut state = settings::state(&st.settings, st.software_encoder, st.sound, stream, answering, virtual_desktop, stage);
         state.session_paired = Some(paired);
         protocol::message(kind::HOST_SETTINGS, protocol::now(), false, &serde_json::to_vec(&state).unwrap())
     }
@@ -419,6 +426,10 @@ impl Server {
         if change.virtual_desktop.is_some() && !st.clients.get(&id).is_some_and(|c| c.paired) {
             next.virtual_desktop = st.settings.virtual_desktop;
             refused.push("the Virtual Desktop (only from a paired device)".into());
+        }
+        if next.virtual_display && !st.stage_available {
+            next.virtual_display = st.settings.virtual_display;
+            refused.push(format!("the Virtual Display ({STAGE_NOTE})"));
         }
         if next.virtual_desktop && !st.virtual_available {
             next.virtual_desktop = st.settings.virtual_desktop;
@@ -1036,6 +1047,20 @@ impl Server {
         size
     }
 
+    /// The extension runs (it moves windows) with GNOME's own API: a window can be staged.
+    pub fn set_stage_available(&self, on: bool) {
+        let mut st = self.state.lock().unwrap();
+        if st.stage_available != on {
+            st.stage_available = on;
+            self.broadcast_settings(&st, None);
+        }
+    }
+
+    /// A window streams from a monitor of its own (Virtual Display).
+    fn staged(st: &State) -> bool {
+        st.settings.virtual_display && st.stage_available && matches!(st.active, StreamSource::Window(_))
+    }
+
     fn virtual_shown(st: &State) -> bool {
         st.active == StreamSource::Desktop && st.stops.get(st.stop).is_some_and(|s| s.0 == Some(VIRTUAL_DESKTOP))
     }
@@ -1532,6 +1557,9 @@ fn describe_change(a: &Settings, b: &Settings) -> String {
     }
     if a.send_audio != b.send_audio {
         parts.push(format!("Send Audio {}", if b.send_audio { "on" } else { "off" }));
+    }
+    if a.virtual_display != b.virtual_display {
+        parts.push(format!("Virtual Display {}", if b.virtual_display { "on" } else { "off" }));
     }
     if a.virtual_desktop != b.virtual_desktop {
         parts.push(format!("Virtual Desktop {}", if b.virtual_desktop { "on" } else { "off" }));

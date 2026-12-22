@@ -12,7 +12,10 @@
 //!   a connected device asks for, and what the compositor sends.
 //! - Prioritize Speed: this host always runs NVENC at its lowest-latency preset, so it says on and
 //!   refuses off (the panel shows "kept its setting").
-//! - Virtual Display: not on Linux (unavailable, with a note). Direct Wireless: no row (nil).
+//! - Virtual Display (`virtualDisplay`): a streamed window on a monitor of its own, at its Aa size
+//!   (`server::VirtualSize::window`); off unless turned on. Available with GNOME's own screen-cast
+//!   API and the extension (it moves the window); otherwise unavailable, with a note.
+//! - Direct Wireless: no row (nil).
 //! - Virtual Desktop (`virtualDesktop`): a monitor of the device's own, the Desktop's last stop
 //!   (`server::VIRTUAL_DESKTOP`); off unless turned on, for every device. Nil (no row) without
 //!   GNOME's own screen-cast API. Open Apps on it (`virtualDesktopApps`): nil, not on this host.
@@ -40,6 +43,8 @@ pub struct Settings {
     pub send_audio: bool,
     #[serde(rename = "virtualDesktop", default)]
     pub virtual_desktop: bool,
+    #[serde(rename = "virtualDisplay", default)]
+    pub virtual_display: bool,
 }
 
 fn on() -> bool {
@@ -48,7 +53,7 @@ fn on() -> bool {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { max_fps: 120, bitrate: 15_000_000, capture_scale: 1.0, send_audio: true, virtual_desktop: false }
+        Settings { max_fps: 120, bitrate: 15_000_000, capture_scale: 1.0, send_audio: true, virtual_desktop: false, virtual_display: false }
     }
 }
 
@@ -184,8 +189,9 @@ pub fn accept(current: Settings, c: &HostSettingsChange) -> (Settings, Vec<Strin
     if c.prioritize_speed == Some(false) {
         refused.push("prioritize speed off (this host always encodes for the lowest latency)".into());
     }
-    if c.virtual_display == Some(true) {
-        refused.push("virtual display (not on Linux)".into());
+    // Refused by the server while it cannot stage a window.
+    if let Some(v) = c.virtual_display {
+        s.virtual_display = v;
     }
     if let Some(v) = c.send_audio {
         s.send_audio = v;
@@ -206,20 +212,21 @@ pub fn accept(current: Settings, c: &HostSettingsChange) -> (Settings, Vec<Strin
 /// The state a device is sent.
 /// `sound`: this host sends sound (audio.rs found its encoder).
 /// `virtual_desktop`: this host can make the Virtual Desktop, and how it is now; None: it cannot.
-pub fn state(s: &Settings, software: bool, sound: bool, stream: Option<RunningStream>, answering: Option<i64>, virtual_desktop: Option<VirtualDesktopState>) -> HostSettingsState {
+/// `virtual_display`: this host can stage a window now, or why not.
+pub fn state(s: &Settings, software: bool, sound: bool, stream: Option<RunningStream>, answering: Option<i64>, virtual_desktop: Option<VirtualDesktopState>, virtual_display: Result<(), String>) -> HostSettingsState {
     HostSettingsState {
         settings: StreamSettings {
             max_fps: s.max_fps,
             bitrate: s.bitrate,
             capture_scale: s.capture_scale,
             prioritize_speed: true,
-            virtual_display: false,
+            virtual_display: s.virtual_display,
             send_audio: sound.then_some(s.send_audio),
             virtual_desktop: virtual_desktop.is_some().then_some(s.virtual_desktop),
         },
         persistent: true,
-        virtual_display_available: false,
-        virtual_display_note: Some("Linux has no virtual display for Sill; windows stream from the screen.".into()),
+        virtual_display_available: virtual_display.is_ok(),
+        virtual_display_note: virtual_display.err(),
         software_encoder: software,
         stream,
         answering,
@@ -232,10 +239,12 @@ pub fn state(s: &Settings, software: bool, sound: bool, stream: Option<RunningSt
 mod tests {
     use super::*;
 
+    const NOTE: &str = "Needs GNOME's own screen-cast API and the sill-linux GNOME Shell extension.";
+
     #[test]
     fn state_json_is_sills() {
         let s = Settings::default();
-        let st = state(&s, false, true, Some(RunningStream { width: 1920, height: 1080, fps: 60, mbps: 15, on_virtual_display: false }), Some(3), None);
+        let st = state(&s, false, true, Some(RunningStream { width: 1920, height: 1080, fps: 60, mbps: 15, on_virtual_display: false }), Some(3), None, Err(NOTE.into()));
         let v = serde_json::to_value(&st).unwrap();
         assert_eq!(
             v,
@@ -243,18 +252,19 @@ mod tests {
                 "settings": {"maxFPS": 120, "bitrate": 15000000, "captureScale": 1.0, "prioritizeSpeed": true, "virtualDisplay": false, "sendAudio": true},
                 "persistent": true,
                 "virtualDisplayAvailable": false,
-                "virtualDisplayNote": "Linux has no virtual display for Sill; windows stream from the screen.",
+                "virtualDisplayNote": NOTE,
                 "softwareEncoder": false,
                 "stream": {"width": 1920, "height": 1080, "fps": 60, "mbps": 15, "onVirtualDisplay": false},
                 "answering": 3
             })
         );
-        let bare = serde_json::to_value(state(&s, true, false, None, None, None)).unwrap();
+        let bare = serde_json::to_value(state(&s, true, false, None, None, None, Ok(()))).unwrap();
+        assert_eq!((&bare["virtualDisplayAvailable"], bare.get("virtualDisplayNote")), (&true.into(), None));
         assert!(bare.get("stream").is_none() && bare.get("answering").is_none());
         assert!(bare["settings"].get("sendAudio").is_none(), "a host without sound says nil");
         assert!(bare["settings"].get("virtualDesktop").is_none() && bare.get("virtualDesktopState").is_none());
         let vd = VirtualDesktopState { available: true, shown: true, size: Some("1376x1032@2".into()), hz: Some(120) };
-        let v = serde_json::to_value(state(&s, false, true, None, None, Some(vd))).unwrap();
+        let v = serde_json::to_value(state(&s, false, true, None, None, Some(vd), Ok(()))).unwrap();
         assert_eq!(v["settings"]["virtualDesktop"], false);
         assert_eq!(v["virtualDesktopState"], serde_json::json!({"available": true, "shown": true, "size": "1376x1032@2", "hz": 120}));
     }
@@ -272,7 +282,9 @@ mod tests {
         assert_eq!(refused.len(), 3);
 
         let c: HostSettingsChange = serde_json::from_str(r#"{"token":9,"prioritizeSpeed":false,"virtualDisplay":true,"directWireless":true}"#).unwrap();
-        assert_eq!(accept(Settings::default(), &c).1.len(), 3);
+        let (s, refused) = accept(Settings::default(), &c);
+        assert!(s.virtual_display);
+        assert_eq!(refused.len(), 2);
         let c: HostSettingsChange = serde_json::from_str(r#"{"token":10,"prioritizeSpeed":true,"virtualDisplay":false}"#).unwrap();
         assert!(accept(Settings::default(), &c).1.is_empty());
         let c: HostSettingsChange = serde_json::from_str(r#"{"token":11,"sendAudio":false}"#).unwrap();
@@ -297,11 +309,12 @@ mod tests {
     fn saved_and_loaded() {
         let dir = std::env::temp_dir().join(format!("sill-settings-{}", uuid::Uuid::new_v4()));
         let p = dir.join("settings.json");
-        let s = Settings { max_fps: 60, bitrate: 40_000_000, capture_scale: 2.0, send_audio: false, virtual_desktop: true };
+        let s = Settings { max_fps: 60, bitrate: 40_000_000, capture_scale: 2.0, send_audio: false, virtual_desktop: true, virtual_display: true };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p), s);
         std::fs::write(&p, br#"{"maxFPS":60,"bitrate":40000000,"captureScale":2}"#).unwrap();
         assert!(Settings::load(&p).send_audio, "settings saved before sound: on");
+        assert!(!Settings::load(&p).virtual_display, "saved before the Virtual Display: off");
         std::fs::write(&p, br#"{"maxFPS":99,"bitrate":1,"captureScale":3}"#).unwrap();
         assert_eq!(Settings::load(&p), Settings::default(), "out-of-range values fall back");
         std::fs::remove_dir_all(dir).unwrap();
