@@ -787,6 +787,7 @@ impl Server {
                         }
                         // Aa set to Off (a scale, then none): the window goes back, as when it stops streaming.
                         let off = st.viewport.as_ref().is_some_and(|was| was.scale.is_some()) && v.scale.is_none();
+                        let was_staged = Self::staged(&st);
                         st.viewport = Some(v.clone());
                         // The Virtual Desktop follows the device: made again at its new size.
                         let size = VirtualSize::of(Some(&v), st.settings.max_fps);
@@ -799,7 +800,7 @@ impl Server {
                         if Self::staged(&st)
                             && let Some(m) = Self::active_mutter_id(&st) {
                             let size = VirtualSize::window(&v, st.settings.max_fps);
-                            if st.virtual_made.is_some_and(|made| made != size) {
+                            if !was_staged || st.virtual_made.is_some_and(|made| made != size) {
                                 println!("Virtual Display: {}×{} pt now, for client {id}.", size.width / 2, size.height / 2);
                                 st.virtual_made = Some(size);
                                 let _ = self.control.send(Control::Remake(Source::Window(m)));
@@ -807,7 +808,7 @@ impl Server {
                         }
                         if let Some(fit) = Self::fit_control(&st) {
                             let _ = self.control.send(fit);
-                        } else if off && matches!(st.active, StreamSource::Window(_)) {
+                        } else if off && matches!(st.active, StreamSource::Window(_)) && !Self::staged(&st) {
                             let _ = self.control.send(Control::Unfit);
                         }
                         drop(st);
@@ -922,7 +923,9 @@ impl Server {
                 let m = st.mutter_ids[&w];
                 let title = st.windows.iter().find(|x| x.id == w).map(|x| format!("{} — {}", x.app_name, x.title)).unwrap_or_default();
                 println!("Streaming: window {title}");
-                Control::Start(Source::Window(m))
+                // Staged: recorded anew even if the capture side still holds this window from
+                // before a stop (its monitor and place went with the stop).
+                if Self::staged(&st) { Control::Remake(Source::Window(m)) } else { Control::Start(Source::Window(m)) }
             }
         };
         let list = self.window_list(&st);
@@ -1097,7 +1100,10 @@ impl Server {
     /// A window streams from a monitor of its own (Virtual Display).
     fn staged(st: &State) -> bool {
         let StreamSource::Window(w) = st.active else { return false };
-        st.settings.virtual_display && st.stage_available && st.mutter_ids.get(&w).is_some_and(|m| Some(*m) != st.stage_failed)
+        st.settings.virtual_display
+            && st.stage_available
+            && st.viewport.is_some()
+            && st.mutter_ids.get(&w).is_some_and(|m| Some(*m) != st.stage_failed)
     }
 
     /// The monitor to stage the streamed window on now, if it is staged (the capture side asks as
@@ -1115,6 +1121,9 @@ impl Server {
     /// The capture side could not stage this window: it is recorded again as a plain window.
     pub fn stage_failed(&self, mutter_id: u64) {
         let mut st = self.state.lock().unwrap();
+        if Self::active_mutter_id(&st) != Some(mutter_id) {
+            return; // picked away from meanwhile
+        }
         st.stage_failed = Some(mutter_id);
         let _ = self.control.send(Control::Remake(Source::Window(mutter_id)));
         if let Some(fit) = Self::fit_control(&st) {
@@ -1432,8 +1441,9 @@ impl Server {
                 Self::stop_unwatched(&mut st, &self.control);
             } else {
                 // A window Aa sized goes back now, not when the wait ends: a device that comes back
-                // sends its viewport on connecting, and the window is sized again.
-                if matches!(st.active, StreamSource::Window(_)) {
+                // sends its viewport on connecting, and the window is sized again. A staged one
+                // stays on its monitor, which still streams.
+                if matches!(st.active, StreamSource::Window(_)) && !Self::staged(&st) {
                     let _ = self.control.send(Control::Unfit);
                 }
                 let left_at = st.left_at;
@@ -1915,7 +1925,10 @@ mod tests {
     /// A server with window 1 (Mutter's 77) listed, the Virtual Display on and available, and a
     /// device connected that sent a viewport at Aa 0.75.
     fn staging() -> (Server, Receiver<Control>, StdStream) {
-        let (server, crx, addr) = start();
+        let (ctx, crx) = smpsc::channel();
+        // The stream outlives the last device, as by default.
+        let server = Server::new("test host".into(), ctx, Door::Plain, None).keep_streaming(Duration::from_secs(60));
+        let addr = server.listen(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
         {
             let mut st = server.state.lock().unwrap();
             st.wire_ids.insert(77, 1);
@@ -1946,7 +1959,8 @@ mod tests {
         let (server, crx, mut s) = staging();
         let pick = |s: &mut StdStream, src: &[u8]| s.write_all(&protocol::message(kind::SELECT_SOURCE, 0.0, false, src)).unwrap();
         pick(&mut s, br#"{"window":{"_0":1}}"#);
-        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Start(Source::Window(77))));
+        // Remake, not Start: after a stop the capture side still holds this window as its source.
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
         assert_eq!(next_control(&crx, Duration::from_millis(300)), None, "no Fit: the stage sizes it");
         assert_eq!(server.stage_size().map(|v| (v.width / 2, v.height / 2)), Some((1511, 992)));
         // Another Aa: made again; the same one: left as it is.
@@ -1968,12 +1982,60 @@ mod tests {
     fn staging_needs_the_switch() {
         let (server, crx, mut s) = staging();
         s.write_all(&protocol::message(kind::SELECT_SOURCE, 0.0, false, br#"{"window":{"_0":1}}"#)).unwrap();
-        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Start(Source::Window(77))));
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
         // Turned off while it streams: a plain window again, and Aa fits it.
         s.write_all(&protocol::message(kind::CHANGE_SETTINGS, 0.0, false, br#"{"token":1,"virtualDisplay":false}"#)).unwrap();
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Fit(77, 1511, 992)));
         assert_eq!(server.stage_size(), None);
+    }
+
+    #[test]
+    fn a_staged_window_is_not_sent_home_while_it_streams() {
+        let (server, crx, mut s) = staging();
+        s.write_all(&protocol::message(kind::SELECT_SOURCE, 0.0, false, br#"{"window":{"_0":1}}"#)).unwrap();
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
+        server.stage_size();
+        // Aa Off: made again at the panel's size, and no Unfit (it would send the window home).
+        s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":1133,"height":744}"#)).unwrap();
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
+        assert_eq!(next_control(&crx, Duration::from_millis(300)), None);
+        // The last device leaves (the stream kept 60 s): no Unfit either.
+        drop(s);
+        assert_eq!(next_control(&crx, Duration::from_millis(500)), None);
+    }
+
+    #[test]
+    fn a_late_stage_failure_for_another_window_is_ignored() {
+        let (server, crx, mut s) = staging();
+        server.state.lock().unwrap().wire_ids.insert(88, 2);
+        server.state.lock().unwrap().mutter_ids.insert(2, 88);
+        s.write_all(&protocol::message(kind::SELECT_SOURCE, 0.0, false, br#"{"window":{"_0":2}}"#)).unwrap();
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(88))));
+        server.stage_failed(77);
+        assert_eq!(next_control(&crx, Duration::from_millis(300)), None, "window 77 no longer streams");
+        assert!(server.stage_size().is_some(), "88 is still staged");
+    }
+
+    #[test]
+    fn a_window_picked_before_any_viewport_is_staged_when_one_comes() {
+        let (server, crx, addr) = start();
+        {
+            let mut st = server.state.lock().unwrap();
+            st.wire_ids.insert(77, 1);
+            st.mutter_ids.insert(1, 77);
+            st.settings.virtual_display = true;
+        }
+        server.set_stage_available(true);
+        let mut s = StdStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        read_until(&mut s, kind::WINDOW_LIST);
+        s.write_all(&protocol::message(kind::SELECT_SOURCE, 0.0, false, br#"{"window":{"_0":1}}"#)).unwrap();
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Start(Source::Window(77))), "no size yet: plain");
+        assert_eq!(server.stage_size(), None);
+        s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":1133,"height":744}"#)).unwrap();
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
+        assert!(server.stage_size().is_some());
     }
 
     #[test]

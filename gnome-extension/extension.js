@@ -210,11 +210,19 @@ class Service {
         // Inside the work area of the monitor it is moved to (one that does not fit there, taller
         // than the space under the top bar, say, is moved by GNOME to a monitor where it does); onto
         // that monitor first, as a size is held to the monitor a window is on.
-        const at = new Mtk.Rectangle({x, y, width: 1, height: 1});
-        const monitor = global.display.get_monitor_index_for_rect(at);
-        if (monitor >= 0 && monitor !== w.get_monitor())
+        // The monitor that holds x, y; none (a corner off screen, or between monitors): its own
+        // (get_monitor_index_for_rect would answer the primary one then).
+        let monitor = w.get_monitor();
+        for (let i = 0; i < global.display.get_n_monitors(); i++) {
+            const g = global.display.get_monitor_geometry(i);
+            if (x >= g.x && x < g.x + g.width && y >= g.y && y < g.y + g.height) {
+                monitor = i;
+                break;
+            }
+        }
+        if (monitor !== w.get_monitor())
             w.move_to_monitor(monitor);
-        const a = w.get_work_area_for_monitor(monitor >= 0 ? monitor : w.get_monitor());
+        const a = w.get_work_area_for_monitor(monitor);
         width = Math.min(width, a.width);
         height = Math.min(height, a.height);
         x = Math.max(a.x, Math.min(x, a.x + a.width - width));
