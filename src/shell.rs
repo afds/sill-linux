@@ -142,6 +142,13 @@ impl Client {
             .collect())
     }
 
+    /// Every listable window's id, minimized ones too (they still have a place on a monitor).
+    pub async fn ids_with_minimized(&self) -> Vec<u64> {
+        let Ok(reply) = self.proxy.call_method("ListWindows", &()).await else { return Vec::new() };
+        let rows: Vec<(u64, String, String, String, i32, i32, bool, bool)> = reply.body().deserialize().unwrap_or_default();
+        rows.into_iter().filter(|r| r.7).map(|r| r.0).collect()
+    }
+
     /// A PNG of the window, at most `max` on its longer side.
     pub async fn thumbnail(&self, id: u64, max: u32) -> Option<Vec<u8>> {
         let reply = self.proxy.call_method("Thumbnail", &(id, max)).await.ok()?;

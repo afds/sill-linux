@@ -1463,17 +1463,18 @@ async fn remember_place(conn: &ashpd::zbus::Connection, path: Option<std::path::
 /// whether it was maximized.
 type Carried = (u64, (f64, f64), (i32, i32), bool);
 
-/// The windows whose middle is on the monitor `r` (x, y, width, height).
+/// The windows whose middle is on the monitor `r` (x, y, width, height), minimized ones too (the
+/// show-desktop spread minimizes them; GNOME moves them with the rest as the monitor goes).
 async fn windows_on(s: &crate::shell::Client, r: (i32, i32, i32, i32)) -> Vec<Carried> {
     let mut out = Vec::new();
-    for w in s.list().await.unwrap_or_default() {
-        let Some((f, full_screen)) = s.frame_state(w.id).await else { continue };
+    for id in s.ids_with_minimized().await {
+        let Some((f, full_screen)) = s.frame_state(id).await else { continue };
         let (cx, cy) = (f.x + f.width / 2, f.y + f.height / 2);
         if full_screen || !(r.0..r.0 + r.2).contains(&cx) || !(r.1..r.1 + r.3).contains(&cy) {
             continue;
         }
         let at = (((f.x - r.0) as f64 / r.2 as f64), ((f.y - r.1) as f64 / r.3 as f64));
-        out.push((w.id, at, (f.width, f.height), f.maximized));
+        out.push((id, at, (f.width, f.height), f.maximized));
     }
     out
 }
