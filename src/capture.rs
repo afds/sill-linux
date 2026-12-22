@@ -2262,7 +2262,10 @@ async fn perform(sink: &InputSink, action: &Action) -> Result<()> {
                 Action::Motion { x, y } => rd.notify_pointer_motion_absolute(session, stream, x, y, Default::default()).await,
                 Action::RelMotion { dx, dy } => rd.notify_pointer_motion(session, dx, dy, Default::default()).await,
                 Action::Button { button, pressed } => rd.notify_pointer_button(session, button, state(pressed), Default::default()).await,
-                Action::Axis { dx, dy } => rd.notify_pointer_axis(session, dx, dy, NotifyPointerAxisOptions::default()).await,
+                // shortcut: the slowdown only, not GNOME's pixels-to-points step (the portal's stream
+                // size in points is not known here); add it if scrolling on other desktops at scale 2
+                // is reported too fast.
+                Action::Axis { dx, dy } => rd.notify_pointer_axis(session, dx * SCROLL_SPEED, dy * SCROLL_SPEED, NotifyPointerAxisOptions::default()).await,
                 Action::AxisStop => rd.notify_pointer_axis(session, 0.0, 0.0, NotifyPointerAxisOptions::default().set_finish(true)).await,
                 Action::Key { code, pressed } => rd.notify_keyboard_keycode(session, code, state(pressed), Default::default()).await,
                 Action::Keysym { sym, pressed } => rd.notify_keyboard_keysym(session, sym, state(pressed), Default::default()).await,
