@@ -164,6 +164,25 @@ pub fn spot(place: &Place, size: (i32, i32), others: &[Monitor]) -> Option<(i32,
     (!covers).then_some((x, y))
 }
 
+/// A monitor's own settings as GetCurrentState gives them, in ApplyMonitorsConfig's words: left
+/// out, they would go back to Mutter's defaults (HDR off, say) while the virtual monitor is there.
+fn kept_properties(props: Option<&HashMap<String, OwnedValue>>) -> HashMap<String, Value<'static>> {
+    let mut out = HashMap::new();
+    let Some(p) = props else { return out };
+    let flag = |k: &str| p.get(k).and_then(|v| bool::try_from(v.clone()).ok());
+    let number = |k: &str| p.get(k).and_then(|v| u32::try_from(v.clone()).ok());
+    if flag("supports-underscanning") == Some(true)
+        && let Some(on) = flag("is-underscanning") {
+        out.insert("underscanning".to_string(), Value::from(on));
+    }
+    for key in ["color-mode", "rgb-range"] {
+        if let Some(n) = number(key) {
+            out.insert(key.to_string(), Value::from(n));
+        }
+    }
+    out
+}
+
 /// Right of the rightmost real monitor, level with its top.
 pub fn default_place(real: &[Monitor]) -> Option<Place> {
     let a = real.iter().max_by_key(|m| (m.rect.0 + m.rect.2, -m.rect.1))?;
@@ -205,7 +224,7 @@ pub async fn place_virtual(conn: &zbus::Connection, connector: &str, scale: f64,
         let mut specs = Vec::new();
         for spec in &l.5 {
             let mode = current_mode(&spec.0).ok_or_else(|| anyhow!("{} has no current mode", spec.0))?;
-            specs.push((spec.0.clone(), mode.0.clone(), HashMap::<String, Value>::new()));
+            specs.push((spec.0.clone(), mode.0.clone(), kept_properties(monitors.iter().find(|m| m.0 .0 == spec.0).map(|m| &m.2))));
         }
         let ours = l.5.iter().any(|spec| spec.0 == connector);
         let (x, y) = if ours { at } else { (l.0, l.1) };
@@ -472,6 +491,20 @@ mod place_tests {
         assert_eq!(spot(&p, (1133, 744), &real), Some((3840, 0)));
         assert_eq!(spot(&p, (1133, 744), &others), None, "the old one is there");
         assert_eq!(spot(&default_place(&others).unwrap(), (1133, 744), &others), Some((4584, 0)));
+    }
+
+    #[test]
+    fn a_monitors_own_settings_are_kept() {
+        let mut p = HashMap::new();
+        p.insert("color-mode".to_string(), OwnedValue::from(2u32));
+        p.insert("rgb-range".to_string(), OwnedValue::from(1u32));
+        p.insert("supports-underscanning".to_string(), OwnedValue::from(false));
+        p.insert("is-underscanning".to_string(), OwnedValue::from(false));
+        p.insert("display-name".to_string(), OwnedValue::try_from(Value::from("LG")).unwrap());
+        let kept = kept_properties(Some(&p));
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept.get("color-mode"), Some(&Value::from(2u32)), "HDR stays on");
+        assert_eq!(kept.get("rgb-range"), Some(&Value::from(1u32)));
     }
 
     #[test]
