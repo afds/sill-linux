@@ -29,10 +29,9 @@ The Sill app on an iPad, streaming from Ubuntu with GNOME.
   - All Apps, with icons, to start an app;
   - Aa sizes the window to the device's panel, and it goes back when it stops streaming or Aa is
     set to Off.
-- **More than one monitor:** each monitor but the main one is an entry with the windows, named after
-  the monitor ("Dell 27″ (DP-2)", with a monitor icon and a thumbnail); a tap streams that monitor, and input goes there. Desktop is the
-  main monitor (`--monitor` picks another); with the app's 0.6.2, a tap on Desktop while it
-  streams steps to the next monitor (left to right, round to the main one).
+- **More than one monitor:** Desktop is the main monitor (`--monitor` picks another); a tap on
+  Desktop while it streams steps to the next monitor (left to right, round to the main one), and
+  input goes there. This needs the app's 0.6.2 or later: an older app reaches only the main one.
 - **A Virtual Desktop** (GNOME, the app's 0.7 and later): a monitor of the device's own, made at
   its size and refresh rate (2× its points) after the real ones on the Desktop button, and made
   again at the new size when the device turns. Off until turned on in the app's Settings; it goes

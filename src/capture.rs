@@ -931,15 +931,14 @@ async fn with_extension(server: Server, conn: ashpd::zbus::Connection, connector
         tokio::spawn(watch_clipboard(server.clone(), s.clone()));
     }
     tokio::spawn(watch_cursor(server.clone(), s.clone()));
-    tokio::spawn(watch_windows(server, s.clone(), conn.clone(), connector.clone(), running >= 4));
+    tokio::spawn(watch_windows(server, s.clone(), conn.clone(), connector.clone()));
 }
 
-/// A monitor other than the Desktop's goes to the devices as a "window" with an id that has this
-/// bit (Mutter's window ids are 32-bit), and a hash of its connector: picked, it streams that
-/// whole monitor.
+/// A monitor other than the Desktop's is a Desktop stop with an id that has this bit (Mutter's
+/// window ids are 32-bit), and a hash of its connector: stepped to, it streams that whole monitor.
 const DISPLAY_ID: u64 = 1 << 63;
 
-/// The monitors offered as windows, with their ids.
+/// The monitors other than the Desktop's, with their ids.
 static DISPLAYS: std::sync::Mutex<Vec<(u64, crate::mutter::Monitor)>> = std::sync::Mutex::new(Vec::new());
 /// Where the Desktop's monitor sits now (x, y, width, height), as `watch_windows` last looked.
 static DESKTOP_RECT: std::sync::Mutex<Option<(i32, i32, i32, i32)>> = std::sync::Mutex::new(None);
@@ -963,11 +962,6 @@ fn display(id: u64) -> Option<crate::mutter::Monitor> {
         return None;
     }
     DISPLAYS.lock().unwrap().iter().find(|(i, _)| *i == id).map(|(_, m)| m.clone())
-}
-
-/// A display's app id: its own, so each is a row of its own in the app's Apps drawer.
-fn display_app(m: &crate::mutter::Monitor) -> String {
-    format!("sill-linux.display.{}", m.connector)
 }
 
 fn is_display(source: Source) -> bool {
@@ -1429,9 +1423,8 @@ async fn watch_pointer(server: Server, shell: crate::shell::Client, desktop: Opt
 /// The window list into the server, again on every change, and thumbnails while devices watch:
 /// as Sill for Mac, each at most 208×132, every 2 s for a window that changed or streams, else
 /// every 6 s, and all again when a device joins.
-/// Monitors other than the Desktop's are listed too (`DISPLAY_ID`), first, with thumbnails of the
-/// whole monitor when the extension takes them (`monitor_thumbs`, version 4).
-async fn watch_windows(server: Server, shell: crate::shell::Client, conn: ashpd::zbus::Connection, mut desktop: String, monitor_thumbs: bool) {
+/// The monitors are the Desktop button's stops, not entries of the list.
+async fn watch_windows(server: Server, shell: crate::shell::Client, conn: ashpd::zbus::Connection, mut desktop: String) {
     const BOX: u32 = 208;
     let mut changes = match shell.changes().await {
         Ok(c) => Some(c),
@@ -1447,7 +1440,6 @@ async fn watch_windows(server: Server, shell: crate::shell::Client, conn: ashpd:
     let mut failed = false;
     let mut apps_sent = false;
     let mut displays: Vec<(u64, crate::mutter::Monitor)> = Vec::new();
-    let mut display_stamps: HashMap<u64, Instant> = HashMap::new();
     let mut sound_of: Option<(u64, Option<u32>)> = None;
     loop {
         let changed = tokio::select! {
@@ -1510,8 +1502,7 @@ async fn watch_windows(server: Server, shell: crate::shell::Client, conn: ashpd:
                 .collect();
             if now_displays != displays {
                 for (_, m) in now_displays.iter().filter(|d| !displays.contains(d)) {
-                    println!("Displays: {} ({}, {}×{}) is offered with the windows.", m.name, m.connector, m.rect.2, m.rect.3);
-                    server.add_icon(&display_app(m), crate::icon::display_icon());
+                    println!("Displays: {} ({}, {}×{}) is a stop of the Desktop button.", m.name, m.connector, m.rect.2, m.rect.3);
                 }
                 displays = now_displays;
                 *DISPLAYS.lock().unwrap() = displays.clone();
@@ -1519,17 +1510,8 @@ async fn watch_windows(server: Server, shell: crate::shell::Client, conn: ashpd:
             // After DISPLAYS: a step records a display by its id there.
             server.set_desktop_stops(stops);
         }
-        // The server sends the list only when it changed.
-        // The app shows a window's app name and icon, not its title: each display is an app of
-        // its own, named after the monitor.
-        let hosts = displays.iter().map(|(id, m)| HostWindow {
-            mutter_id: *id,
-            title: format!("{} ({})", m.name, m.connector),
-            app_name: format!("{} ({})", m.name, m.connector),
-            app_id: display_app(m),
-            width: m.rect.2 as i64,
-            height: m.rect.3 as i64,
-        });
+        // The server sends the list only when it changed. The monitors are not in it: the Desktop
+        // button steps through them (kind 47).
         let windows = list.iter().map(|w| HostWindow {
             mutter_id: w.id,
             title: w.title.clone(),
@@ -1538,7 +1520,7 @@ async fn watch_windows(server: Server, shell: crate::shell::Client, conn: ashpd:
             width: w.width as i64,
             height: w.height as i64,
         });
-        server.set_windows(hosts.chain(windows).collect());
+        server.set_windows(windows.collect());
         let pending = PENDING_LAUNCH.lock().unwrap().clone();
         if let Some((app, at)) = pending {
             if at.elapsed() > LAUNCH_WAIT {
@@ -1579,13 +1561,11 @@ async fn watch_windows(server: Server, shell: crate::shell::Client, conn: ashpd:
         let clients = server.client_count();
         if clients == 0 {
             stamps.clear();
-            display_stamps.clear();
             last_clients = 0;
             continue;
         }
         if clients > last_clients {
             stamps.clear();
-            display_stamps.clear();
         }
         last_clients = clients;
         stamps.retain(|id, _| list.iter().any(|w| w.id == *id));
@@ -1602,19 +1582,6 @@ async fn watch_windows(server: Server, shell: crate::shell::Client, conn: ashpd:
             stamps.insert(w.id, (w.clone(), now));
             if let Some(png) = shell.thumbnail(w.id, BOX).await {
                 server.broadcast_thumbnail(w.id, &png);
-            }
-        }
-        if monitor_thumbs {
-            for (id, m) in &displays {
-                // A whole-monitor screenshot stalls GNOME's main thread (~120 ms at 4K), so seldom.
-                let due = display_stamps.get(id).is_none_or(|at| now.duration_since(*at) >= Duration::from_secs(30));
-                if !due {
-                    continue;
-                }
-                display_stamps.insert(*id, now);
-                if let Some(png) = shell.monitor_thumbnail(&m.connector, BOX).await {
-                    server.broadcast_thumbnail(*id, &png);
-                }
             }
         }
     }
