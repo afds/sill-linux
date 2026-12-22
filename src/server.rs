@@ -102,6 +102,9 @@ pub enum Control {
     Fit(u64, i32, i32),
     /// Aa's Off: the window Aa sized goes back.
     Unfit,
+    /// Record this source anew though it streams already: the Virtual Desktop or a staged window
+    /// at a new size, or a window staged or unstaged.
+    Remake(Source),
 }
 
 /// `Server::sound_of`.
@@ -149,6 +152,15 @@ impl VirtualSize {
         let side = |x: f64| (x * k).round().clamp(800.0, 4096.0) as i32;
         let hz = viewport.and_then(|v| v.fps).unwrap_or(60).clamp(24, max_fps.max(24)) as i32;
         VirtualSize { width: side(w) * 2, height: side(h) * 2, hz }
+    }
+
+    /// A staged window's monitor (Virtual Display): the window's Aa size, the panel over the Aa
+    /// scale (Off: 1), each side 200 to 4096 points, at 2×; the rate as `of`.
+    pub fn window(viewport: &Viewport, max_fps: i64) -> VirtualSize {
+        let k = viewport.scale.filter(|s| *s > 0.0).unwrap_or(1.0);
+        let side = |x: f64| (x / k).round().clamp(200.0, 4096.0) as i32;
+        let hz = Self::of(Some(viewport), max_fps).hz;
+        VirtualSize { width: side(viewport.width) * 2, height: side(viewport.height) * 2, hz }
     }
 }
 
@@ -267,6 +279,8 @@ struct State {
     virtual_made: Option<VirtualSize>,
     /// The extension runs with GNOME's own API: a streamed window can be staged (Virtual Display).
     stage_available: bool,
+    /// A window (Mutter's id) the capture side could not stage: it streams plain until picked anew.
+    stage_failed: Option<u64>,
     /// The stop the Desktop shows, or comes back to while a window streams.
     stop: usize,
     /// Who moves this machine's pointer (kind 26).
@@ -326,6 +340,7 @@ impl Server {
                 virtual_available: false,
                 virtual_made: None,
                 stage_available: false,
+                stage_failed: None,
                 stop: 0,
             })),
             control,
@@ -422,6 +437,7 @@ impl Server {
     fn change_settings(&self, id: u64, change: HostSettingsChange) {
         let mut st = self.state.lock().unwrap();
         let label = st.clients.get(&id).map(|c| c.label.clone()).unwrap_or_default();
+        let was_staged = Self::staged(&st);
         let (mut next, mut refused) = settings::accept(st.settings, &change);
         if change.virtual_desktop.is_some() && !st.clients.get(&id).is_some_and(|c| c.paired) {
             next.virtual_desktop = st.settings.virtual_desktop;
@@ -446,6 +462,14 @@ impl Server {
                     eprintln!("Settings: could not save {}: {e}", path.display());
                 }
             self.reapply(&st);
+            // The streamed window moves onto its own monitor, or back.
+            if Self::staged(&st) != was_staged
+                && let Some(m) = Self::active_mutter_id(&st) {
+                let _ = self.control.send(Control::Remake(Source::Window(m)));
+                if let Some(fit) = Self::fit_control(&st) {
+                    let _ = self.control.send(fit);
+                }
+            }
             if next.virtual_desktop != st.stops.iter().any(|s| s.0 == Some(VIRTUAL_DESKTOP)) {
                 self.restop(&mut st);
             }
@@ -769,7 +793,17 @@ impl Server {
                         if Self::virtual_shown(&st) && st.virtual_made.is_some_and(|m| m != size) {
                             println!("Virtual Desktop: {}×{} pt at {} Hz now, for client {id}.", size.width / 2, size.height / 2, size.hz);
                             st.virtual_made = Some(size);
-                            let _ = self.control.send(Control::Start(Source::Window(VIRTUAL_DESKTOP)));
+                            let _ = self.control.send(Control::Remake(Source::Window(VIRTUAL_DESKTOP)));
+                        }
+                        // A staged window follows Aa and the device's turns the same way.
+                        if Self::staged(&st)
+                            && let Some(m) = Self::active_mutter_id(&st) {
+                            let size = VirtualSize::window(&v, st.settings.max_fps);
+                            if st.virtual_made.is_some_and(|made| made != size) {
+                                println!("Virtual Display: {}×{} pt now, for client {id}.", size.width / 2, size.height / 2);
+                                st.virtual_made = Some(size);
+                                let _ = self.control.send(Control::Remake(Source::Window(m)));
+                            }
                         }
                         if let Some(fit) = Self::fit_control(&st) {
                             let _ = self.control.send(fit);
@@ -874,6 +908,7 @@ impl Server {
             return;
         }
         st.active = chosen;
+        st.stage_failed = None;
         let control = match chosen {
             StreamSource::None => {
                 println!("Streaming: nothing");
@@ -904,6 +939,9 @@ impl Server {
     /// Aa while a window streams: its frame sized to the panel over the text scale (nothing
     /// before the device first sets Aa, as Sill for Mac).
     fn fit_control(st: &State) -> Option<Control> {
+        if Self::staged(st) {
+            return None; // its monitor is its size
+        }
         let StreamSource::Window(w) = st.active else { return None };
         let v = st.viewport.as_ref()?;
         let scale = v.scale.filter(|s| *s > 0.0)?;
@@ -1058,7 +1096,37 @@ impl Server {
 
     /// A window streams from a monitor of its own (Virtual Display).
     fn staged(st: &State) -> bool {
-        st.settings.virtual_display && st.stage_available && matches!(st.active, StreamSource::Window(_))
+        let StreamSource::Window(w) = st.active else { return false };
+        st.settings.virtual_display && st.stage_available && st.mutter_ids.get(&w).is_some_and(|m| Some(*m) != st.stage_failed)
+    }
+
+    /// The monitor to stage the streamed window on now, if it is staged (the capture side asks as
+    /// it records it); None before any viewport.
+    pub fn stage_size(&self) -> Option<VirtualSize> {
+        let mut st = self.state.lock().unwrap();
+        if !Self::staged(&st) {
+            return None;
+        }
+        let size = VirtualSize::window(st.viewport.as_ref()?, st.settings.max_fps);
+        st.virtual_made = Some(size);
+        Some(size)
+    }
+
+    /// The capture side could not stage this window: it is recorded again as a plain window.
+    pub fn stage_failed(&self, mutter_id: u64) {
+        let mut st = self.state.lock().unwrap();
+        st.stage_failed = Some(mutter_id);
+        let _ = self.control.send(Control::Remake(Source::Window(mutter_id)));
+        if let Some(fit) = Self::fit_control(&st) {
+            let _ = self.control.send(fit);
+        }
+        self.broadcast_settings(&st, None);
+    }
+
+    /// The streamed window's Mutter id.
+    fn active_mutter_id(st: &State) -> Option<u64> {
+        let StreamSource::Window(w) = st.active else { return None };
+        st.mutter_ids.get(&w).copied()
     }
 
     fn virtual_shown(st: &State) -> bool {
@@ -1824,13 +1892,88 @@ mod tests {
         assert_eq!(server.virtual_size(), VirtualSize { width: 2436, height: 1600, hz: 120 });
         // Turned: made again; the same size again: left as it is.
         s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":744,"height":1133,"fps":120}"#)).unwrap();
-        assert_eq!(next().unwrap(), Control::Start(Source::Window(VIRTUAL_DESKTOP)));
+        assert_eq!(next().unwrap(), Control::Remake(Source::Window(VIRTUAL_DESKTOP)));
         s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":744,"height":1133,"fps":120}"#)).unwrap();
         assert_eq!(next(), None);
         // Turned off while it shows: back to the main monitor.
         s.write_all(&protocol::message(kind::CHANGE_SETTINGS, 0.0, false, br#"{"token":2,"virtualDesktop":false}"#)).unwrap();
         assert_eq!(next().unwrap(), Control::Start(Source::Desktop));
         while list(&mut s).desktop_virtual.is_some() {} // the lists sent before it
+    }
+
+    #[test]
+    fn window_stage_sizes() {
+        let v = |width, height, scale| Viewport { width, height, scale, fps: Some(120), room: None };
+        let pts = |v: &Viewport| { let s = VirtualSize::window(v, 120); (s.width / 2, s.height / 2, s.hz) };
+        assert_eq!(pts(&v(1133.0, 744.0, Some(0.75))), (1511, 992, 120));
+        assert_eq!(pts(&v(1133.0, 744.0, None)), (1133, 744, 120), "Aa Off: 1:1");
+        assert_eq!(pts(&v(100.0, 5000.0, Some(1.0))), (200, 4096, 120));
+        let s = VirtualSize::window(&v(1133.0, 744.0, None), 120);
+        assert_eq!((s.width, s.height), (2266, 1488));
+    }
+
+    /// A server with window 1 (Mutter's 77) listed, the Virtual Display on and available, and a
+    /// device connected that sent a viewport at Aa 0.75.
+    fn staging() -> (Server, Receiver<Control>, StdStream) {
+        let (server, crx, addr) = start();
+        {
+            let mut st = server.state.lock().unwrap();
+            st.wire_ids.insert(77, 1);
+            st.mutter_ids.insert(1, 77);
+            st.settings.virtual_display = true;
+        }
+        server.set_stage_available(true);
+        let mut s = StdStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        read_until(&mut s, kind::WINDOW_LIST);
+        s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":1133,"height":744,"scale":0.75}"#)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        (server, crx, s)
+    }
+
+    /// The next control that is not the encoder's settings.
+    fn next_control(crx: &Receiver<Control>, within: Duration) -> Option<Control> {
+        loop {
+            match crx.recv_timeout(within) {
+                Ok(Control::Apply(_)) => continue,
+                other => return other.ok(),
+            }
+        }
+    }
+
+    #[test]
+    fn a_staged_window_follows_aa() {
+        let (server, crx, mut s) = staging();
+        let pick = |s: &mut StdStream, src: &[u8]| s.write_all(&protocol::message(kind::SELECT_SOURCE, 0.0, false, src)).unwrap();
+        pick(&mut s, br#"{"window":{"_0":1}}"#);
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Start(Source::Window(77))));
+        assert_eq!(next_control(&crx, Duration::from_millis(300)), None, "no Fit: the stage sizes it");
+        assert_eq!(server.stage_size().map(|v| (v.width / 2, v.height / 2)), Some((1511, 992)));
+        // Another Aa: made again; the same one: left as it is.
+        s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":1133,"height":744,"scale":1.0}"#)).unwrap();
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
+        s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":1133,"height":744,"scale":1.0}"#)).unwrap();
+        assert_eq!(next_control(&crx, Duration::from_millis(300)), None);
+        // Staging failed: recorded again as a plain window, until it is picked anew.
+        server.stage_failed(77);
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
+        assert_eq!(server.stage_size(), None);
+        pick(&mut s, br#"{"desktop":{}}"#);
+        pick(&mut s, br#"{"window":{"_0":1}}"#);
+        thread::sleep(Duration::from_millis(200));
+        assert!(server.stage_size().is_some());
+    }
+
+    #[test]
+    fn staging_needs_the_switch() {
+        let (server, crx, mut s) = staging();
+        s.write_all(&protocol::message(kind::SELECT_SOURCE, 0.0, false, br#"{"window":{"_0":1}}"#)).unwrap();
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Start(Source::Window(77))));
+        // Turned off while it streams: a plain window again, and Aa fits it.
+        s.write_all(&protocol::message(kind::CHANGE_SETTINGS, 0.0, false, br#"{"token":1,"virtualDisplay":false}"#)).unwrap();
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Fit(77, 1511, 992)));
+        assert_eq!(server.stage_size(), None);
     }
 
     #[test]

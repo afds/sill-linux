@@ -213,7 +213,7 @@ fn idle(server: &Server, control: &Receiver<Control>, rec: &Recorder, apply: &mu
     loop {
         let req = match control.recv() {
             Err(_) => return Ok(None),
-            Ok(Control::Start(source)) => {
+            Ok(Control::Start(source) | Control::Remake(source)) => {
                 let tried = record(rec, source).map(|c| (c, source)).or_else(|e| {
                     if source == Source::Desktop {
                         return Err(e);
@@ -394,8 +394,12 @@ fn run_pipeline(
     let mut alive_ask: Option<mpsc::Receiver<bool>> = None;
     let result = loop {
         match control.recv_timeout(Duration::from_millis(50)) {
-            // The Virtual Desktop's again: the device's size changed, and it is made anew.
-            Ok(Control::Start(s)) if s != source || s == Source::Window(VIRTUAL_DESKTOP) => {
+            Ok(Control::Start(s)) if s != source => {
+                *streaming = true;
+                break Ok(Outcome::Switch(s));
+            }
+            // Recorded anew though it streams: a new size, or a window staged or unstaged.
+            Ok(Control::Remake(s)) => {
                 *streaming = true;
                 break Ok(Outcome::Switch(s));
             }
