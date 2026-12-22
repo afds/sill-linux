@@ -1055,6 +1055,9 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
     let mut staged: Option<u64> = None;
     // Whether the Virtual Desktop is what streams (its windows go along when it is made again).
     let mut desktop_virtual_shown = false;
+    // Its windows on their way to a new monitor: the next turn (or a close) cancels it and takes
+    // over the ones not moved yet.
+    let mut carrying: Option<(tokio::task::JoinHandle<Vec<Carried>>, Arc<std::sync::atomic::AtomicBool>)> = None;
     async fn restore(shell: &Option<crate::shell::Client>, fitted: &mut HashMap<u64, crate::restore::Record>, keep: Option<u64>) {
         use crate::restore::Decision;
         let Some(s) = shell else { return };
@@ -1191,6 +1194,10 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
             }
             RecReq::Release => restore(&shell, &mut fitted, None).await,
             RecReq::Close => {
+                if let Some((task, cancel)) = carrying.take() {
+                    cancel.store(true, Ordering::Relaxed);
+                    let _ = task.await;
+                }
                 restore(&shell, &mut fitted, None).await;
                 let old = shown.lock().unwrap().take();
                 if let Some((session, stream)) = old {
@@ -1255,10 +1262,19 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                 // The Virtual Desktop made again (the device turned): the windows on it now, to be put
                 // on the new one (GNOME moves them to a real monitor as the old one goes).
                 let virtual_rect = *VIRTUAL_RECT.lock().unwrap();
-                let carried = match (&shell, virtual_rect) {
+                let mut carried = match (&shell, virtual_rect) {
                     (Some(s), Some(r)) if virtual_desktop && desktop_virtual_shown && was_virtual => windows_on(s, r).await,
                     _ => Vec::new(),
                 };
+                // A turn before the last one's windows arrived: those not moved yet come along.
+                if let Some((task, cancel)) = carrying.take() {
+                    cancel.store(true, Ordering::Relaxed);
+                    for w in task.await.unwrap_or_default() {
+                        if virtual_desktop && !carried.iter().any(|c| c.0 == w.0) {
+                            carried.push(w);
+                        }
+                    }
+                }
                 if was_virtual {
                     remember_place(&conn, server.virtual_place_path()).await;
                 }
@@ -1291,12 +1307,16 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                             stream.pixels = Some((m.width, m.height));
                             if virtual_desktop {
                                 let (path, conn, before, shell) = (server.virtual_place_path(), conn.clone(), before_virtual.clone(), shell.clone());
-                                tokio::spawn(async move {
-                                    let placed = scale_virtual(conn, m, before, path, &std::sync::atomic::AtomicBool::new(false)).await;
-                                    if let (Some(to), Some(s)) = (placed, shell) {
-                                        carry_windows(&s, carried, to).await;
+                                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                let stop = cancel.clone();
+                                let task = tokio::spawn(async move {
+                                    let placed = scale_virtual(conn, m, before, path, &stop).await;
+                                    match (placed, shell) {
+                                        (Some(to), Some(s)) => carry_windows(&s, carried, to, &stop).await,
+                                        _ => carried,
                                     }
                                 });
+                                carrying = Some((task, cancel));
                             }
                         }
                         // Too late (`record` gave up): kept, it would hold GNOME's indicator up.
@@ -1467,9 +1487,13 @@ fn carried_frame(at: (f64, f64), size: (i32, i32), to: (i32, i32, i32, i32)) -> 
     (x, y, w, h)
 }
 
-/// The Virtual Desktop's windows onto its new monitor `to`, maximized again where they were.
-async fn carry_windows(s: &crate::shell::Client, windows: Vec<Carried>, to: (i32, i32, i32, i32)) {
-    for (id, at, size, maximized) in &windows {
+/// The Virtual Desktop's windows onto its new monitor `to`, maximized again where they were. Those
+/// not moved when `cancel` comes (another turn) are given back.
+async fn carry_windows(s: &crate::shell::Client, windows: Vec<Carried>, to: (i32, i32, i32, i32), cancel: &std::sync::atomic::AtomicBool) -> Vec<Carried> {
+    for (i, (id, at, size, maximized)) in windows.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return windows[i..].to_vec();
+        }
         let (x, y, w, h) = carried_frame(*at, *size, to);
         // GNOME moves a maximized window only once it is not (staging found the same): each step
         // once the one before has landed.
@@ -1487,6 +1511,7 @@ async fn carry_windows(s: &crate::shell::Client, windows: Vec<Carried>, to: (i32
     if !windows.is_empty() {
         println!("Virtual Desktop: {} window(s) moved onto its new monitor.", windows.len());
     }
+    Vec::new()
 }
 
 /// A window's frame once the app (it may keep a minimum size) and GNOME (it may move it to keep it
