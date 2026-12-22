@@ -1520,6 +1520,7 @@ fn carried_frame(at: (f64, f64), size: (i32, i32), half: Option<bool>, to: (i32,
 /// The Virtual Desktop's windows onto its new monitor `to`, maximized again where they were. Those
 /// not moved when `cancel` comes (another turn) are given back.
 async fn carry_windows(s: &crate::shell::Client, windows: Vec<Carried>, to: (i32, i32, i32, i32), cancel: &std::sync::atomic::AtomicBool) -> Vec<Carried> {
+    let mut moved = 0;
     for (i, Carried { id, at, size, maximized, full_screen, half }) in windows.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return windows[i..].to_vec();
@@ -1529,7 +1530,7 @@ async fn carry_windows(s: &crate::shell::Client, windows: Vec<Carried>, to: (i32
         let to = (*VIRTUAL_RECT.lock().unwrap()).unwrap_or(to);
         // GNOME moves a maximized or full-screen window only once it is not (staging found the
         // same): each step once the one before has landed.
-        let Some((mut now, full_now)) = s.frame_state(*id).await else { continue };
+        let Some((mut now, full_now)) = s.frame_state(*id).await else { continue }; // closed meanwhile
         if full_now {
             s.command("ToggleFullscreen", *id).await;
             let r = settled_frame(s, *id, now).await;
@@ -1545,6 +1546,7 @@ async fn carry_windows(s: &crate::shell::Client, windows: Vec<Carried>, to: (i32
         let own = if *maximized || *full_screen { (now.width, now.height) } else { *size };
         let (x, y, w, h) = carried_frame(*at, own, *half, to);
         if !s.move_resize(*id, x, y, w, h).await {
+            println!("Virtual Desktop: window {id} could not be moved onto its new monitor.");
             continue;
         }
         let landed = settled_frame(s, *id, now).await;
@@ -1553,8 +1555,11 @@ async fn carry_windows(s: &crate::shell::Client, windows: Vec<Carried>, to: (i32
         let on = |r: crate::restore::Rect| (to.0..to.0 + to.2).contains(&(r.0 + r.2 / 2)) && (to.1..to.1 + to.3).contains(&(r.1 + r.3 / 2));
         if !on(landed) && !on((to.0, to.1, landed.2, landed.3)) {
             println!("Virtual Desktop: window {id} keeps {}×{} pt, wider than its monitor; it may stay where GNOME put it.", landed.2, landed.3);
-        } else if !on(landed) {
-            s.move_resize(*id, to.0, to.1, landed.2, landed.3).await;
+        } else {
+            if !on(landed) {
+                s.move_resize(*id, to.0, to.1, landed.2, landed.3).await;
+            }
+            moved += 1;
         }
         if *maximized || *full_screen {
             if *full_screen {
@@ -1565,7 +1570,7 @@ async fn carry_windows(s: &crate::shell::Client, windows: Vec<Carried>, to: (i32
         }
     }
     if !windows.is_empty() {
-        println!("Virtual Desktop: {} window(s) moved onto its new monitor.", windows.len());
+        println!("Virtual Desktop: {moved} of {} window(s) moved onto its new monitor.", windows.len());
     }
     Vec::new()
 }
