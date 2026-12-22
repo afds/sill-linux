@@ -1239,6 +1239,7 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                 if was_virtual {
                     remember_place(&conn, server.virtual_place_path()).await;
                 }
+                let before_virtual = if mode.is_some() { virtual_monitors(&conn).await } else { Vec::new() };
                 let recorded = async {
                     let session = crate::mutter::Session::new(conn.clone()).await?;
                     let stream = match (source, &monitor) {
@@ -1266,9 +1267,8 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                             stream.size = Some((m.width / 2, m.height / 2));
                             stream.pixels = Some((m.width, m.height));
                             if virtual_desktop {
-                                let path = server.virtual_place_path();
-                                let conn = conn.clone();
-                                tokio::spawn(async move { scale_virtual(conn, m, path, &std::sync::atomic::AtomicBool::new(false)).await });
+                                let (path, conn, before) = (server.virtual_place_path(), conn.clone(), before_virtual.clone());
+                                tokio::spawn(async move { scale_virtual(conn, m, before, path, &std::sync::atomic::AtomicBool::new(false)).await });
                             }
                         }
                         // Too late (`record` gave up): kept, it would hold GNOME's indicator up.
@@ -1286,7 +1286,7 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                             stagings += 1;
                             let n = stagings;
                             let task = tokio::spawn(async move {
-                                let (record, result) = stage_window(&conn, &s, id, m, before, prior, path, &stop).await;
+                                let (record, result) = stage_window(&conn, &s, id, m, before, prior, before_virtual, path, &stop).await;
                                 let _ = me.send(RecReq::StagingDone(n));
                                 (id, record, result)
                             });
@@ -1320,12 +1320,26 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
 /// The virtual monitor last made, as it was placed (logical x, y, width, height): the Virtual
 /// Desktop's pointer is judged against it, and input on it scaled to its points.
 static VIRTUAL_RECT: std::sync::Mutex<Option<(i32, i32, i32, i32)>> = std::sync::Mutex::new(None);
+/// Its connector (Meta-N): the other virtual monitors (one being replaced, another program's) are
+/// not ours.
+static VIRTUAL_CONNECTOR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The virtual monitor just made: at scale 1, so its logical size is the pixels asked for, and not
+/// one of `before`.
+fn new_virtual(monitors: Vec<crate::mutter::Monitor>, pixels: (i32, i32), before: &[crate::mutter::Monitor]) -> Option<crate::mutter::Monitor> {
+    monitors.into_iter().find(|x| x.connector.starts_with("Meta-") && (x.rect.2, x.rect.3) == pixels && !before.contains(x))
+}
+
+/// The virtual monitors there now (before a new one is made: it is the one not among them).
+async fn virtual_monitors(conn: &ashpd::zbus::Connection) -> Vec<crate::mutter::Monitor> {
+    crate::mutter::monitors(conn).await.unwrap_or_default().into_iter().filter(|m| m.connector.starts_with("Meta-")).collect()
+}
 
 /// Mutter makes a virtual monitor (Meta-0…) once the pipeline takes its stream, at scale 1: it is
-/// set to 2, so its points are the device's. Found by its size at scale 1 (Mutter reuses the name
-/// of the one it replaces, which is at 2 and another size). Where it is (logical x, y, width,
-/// height); None after 5 s.
-async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize, place_path: Option<std::path::PathBuf>, cancel: &std::sync::atomic::AtomicBool) -> Option<(i32, i32, i32, i32)> {
+/// set to 2, so its points are the device's. Found by its size at scale 1, not among `before`
+/// (those there before it was asked for; Mutter may reuse the name of one gone, at another place
+/// and size). Where it is (logical x, y, width, height); None after 5 s.
+async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize, before: Vec<crate::mutter::Monitor>, place_path: Option<std::path::PathBuf>, cancel: &std::sync::atomic::AtomicBool) -> Option<(i32, i32, i32, i32)> {
     let place = place_path.and_then(|p| std::fs::read(p).ok()).and_then(|d| serde_json::from_slice::<crate::mutter::Place>(&d).ok());
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1333,7 +1347,7 @@ async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize, place_path
             return None;
         }
         let monitors = crate::mutter::monitors(&conn).await.unwrap_or_default();
-        let Some(new) = monitors.into_iter().find(|x| x.connector.starts_with("Meta-") && (x.rect.2, x.rect.3) == (m.width, m.height)) else { continue };
+        let Some(new) = new_virtual(monitors, (m.width, m.height), &before) else { continue };
         let rect = match crate::mutter::place_virtual(&conn, &new.connector, 2.0, place.as_ref()).await {
             Ok((r, scale)) => {
                 println!("Virtual monitor: {}, {}×{} pt at {} Hz, at {},{}{}.", new.connector, r.2, r.3, m.hz, r.0, r.1,
@@ -1346,6 +1360,7 @@ async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize, place_path
             }
         };
         *VIRTUAL_RECT.lock().unwrap() = Some(rect);
+        *VIRTUAL_CONNECTOR.lock().unwrap() = Some(new.connector);
         return Some(rect);
     }
     println!("Virtual monitor: it did not appear within 5 s.");
@@ -1357,10 +1372,11 @@ async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize, place_path
 async fn remember_place(conn: &ashpd::zbus::Connection, path: Option<std::path::PathBuf>) {
     // It is about to go: the real monitors take back its room, so its rectangle would lie.
     *VIRTUAL_RECT.lock().unwrap() = None;
-    let Some(path) = path else { return };
+    let ours = VIRTUAL_CONNECTOR.lock().unwrap().take();
+    let (Some(path), Some(ours)) = (path, ours) else { return };
     let monitors = crate::mutter::monitors(conn).await.unwrap_or_default();
     let (virt, real): (Vec<_>, Vec<_>) = monitors.into_iter().partition(|m| m.connector.starts_with("Meta-"));
-    let Some(place) = virt.first().and_then(|v| crate::mutter::place_of(v.rect, &real)) else { return };
+    let Some(place) = virt.iter().find(|v| v.connector == ours).and_then(|v| crate::mutter::place_of(v.rect, &real)) else { return };
     if let Err(e) = crate::identity::write_private(&path, &serde_json::to_vec(&place).unwrap_or_default()) {
         eprintln!("Virtual monitor: could not save its place in {}: {e}", path.display());
     }
@@ -1394,6 +1410,7 @@ async fn stage_window(
     m: VirtualSize,
     before: (crate::shell::Frame, bool),
     prior: Option<crate::restore::Record>,
+    before_virtual: Vec<crate::mutter::Monitor>,
     place_path: Option<std::path::PathBuf>,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> (Option<crate::restore::Record>, std::result::Result<(), Option<&'static str>>) {
@@ -1402,7 +1419,7 @@ async fn stage_window(
         return (None, Err(Some("it is full screen")));
     }
     // Its points as it got them (at scale 1 when 2 was refused, its pixels).
-    let Some((x, y, w, h)) = scale_virtual(conn.clone(), m, place_path, cancel).await else {
+    let Some((x, y, w, h)) = scale_virtual(conn.clone(), m, before_virtual, place_path, cancel).await else {
         return (None, Err((!cancel.load(Ordering::Relaxed)).then_some("its monitor did not appear within 5 s")));
     };
     let cancelled = || cancel.load(Ordering::Relaxed);
@@ -1673,7 +1690,9 @@ async fn watch_windows(server: Server, shell: crate::shell::Client, conn: ashpd:
         // The Virtual Desktop's own monitor is a stop of its own, never a display.
         let mut monitors = crate::mutter::monitors(&conn).await.unwrap_or_default();
         // The virtual monitor moves as the layout around it changes (or is moved in Settings).
-        *VIRTUAL_RECT.lock().unwrap() = monitors.iter().find(|m| m.connector.starts_with("Meta-")).map(|m| m.rect);
+        if let Some(ours) = VIRTUAL_CONNECTOR.lock().unwrap().as_deref() {
+            *VIRTUAL_RECT.lock().unwrap() = monitors.iter().find(|m| m.connector == ours).map(|m| m.rect);
+        }
         monitors.retain(|m| !m.connector.starts_with("Meta-"));
         if let Ok(main) = desktop_connector(&conn).await
             && main != desktop {
@@ -2070,6 +2089,19 @@ async fn perform(sink: &InputSink, action: &Action) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_new_virtual_monitor_is_not_the_one_it_replaces() {
+        let mon = |c: &str, rect| crate::mutter::Monitor { connector: c.into(), name: c.into(), rect };
+        // Aa 1 to 2: the old one (2266×1488 px at scale 2) is 1133×744 logical, the new one's pixels.
+        let old = mon("Meta-0", (3840, 0, 1133, 744));
+        let new = mon("Meta-1", (0, 0, 1133, 744));
+        assert_eq!(super::new_virtual(vec![old.clone(), new.clone()], (1133, 744), std::slice::from_ref(&old)), Some(new));
+        // The old one gone and its name reused: another place.
+        let reused = mon("Meta-0", (0, 0, 1133, 744));
+        assert_eq!(super::new_virtual(vec![reused.clone()], (1133, 744), std::slice::from_ref(&old)), Some(reused));
+        assert_eq!(super::new_virtual(vec![old.clone()], (1133, 744), &[old]), None, "not made yet");
+    }
+
     #[test]
     fn a_virtual_monitor_takes_positions_in_points() {
         let stream = |in_points| crate::mutter::Stream {
