@@ -146,17 +146,18 @@ pub fn place_of(v: (i32, i32, i32, i32), real: &[Monitor]) -> Option<Place> {
 }
 
 /// The top left corner for a monitor `size` at `place`, still touching its anchor; None when the
-/// anchor is gone or that spot covers another monitor.
-pub fn spot(place: &Place, size: (i32, i32), real: &[Monitor]) -> Option<(i32, i32)> {
+/// anchor is gone or that spot covers another monitor (`others`: every other one, virtual ones
+/// too, as the one being replaced).
+pub fn spot(place: &Place, size: (i32, i32), others: &[Monitor]) -> Option<(i32, i32)> {
     let (w, h) = size;
-    let (ax, ay, aw, ah) = real.iter().find(|m| m.connector == place.anchor)?.rect;
+    let (ax, ay, aw, ah) = others.iter().find(|m| m.connector == place.anchor)?.rect;
     let (x, y) = match place.side {
         Side::Left => (ax - w, ay + place.along.clamp(1 - h, ah - 1)),
         Side::Right => (ax + aw, ay + place.along.clamp(1 - h, ah - 1)),
         Side::Above => (ax + place.along.clamp(1 - w, aw - 1), ay - h),
         Side::Below => (ax + place.along.clamp(1 - w, aw - 1), ay + ah),
     };
-    let covers = real.iter().any(|m| {
+    let covers = others.iter().any(|m| {
         let (mx, my, mw, mh) = m.rect;
         x < mx + mw && mx < x + w && y < my + mh && my < y + h
     });
@@ -183,7 +184,8 @@ pub async fn place_virtual(conn: &zbus::Connection, connector: &str, scale: f64,
         let m = monitors.iter().find(|m| m.0 .0 == c)?;
         m.1.iter().find(|mode| mode.6.get("is-current").and_then(|v| bool::try_from(v.clone()).ok()).unwrap_or(false))
     };
-    let real: Vec<Monitor> = monitors_of(&monitors, &logical, layout_logical).into_iter().filter(|m| !m.connector.starts_with("Meta-")).collect();
+    let others: Vec<Monitor> = monitors_of(&monitors, &logical, layout_logical).into_iter().filter(|m| m.connector != connector).collect();
+    let real: Vec<Monitor> = others.iter().filter(|m| !m.connector.starts_with("Meta-")).cloned().collect();
     let mode = current_mode(connector).ok_or_else(|| anyhow!("{connector} has no current mode"))?;
     let offered = mode.5.iter().any(|s| (s - scale).abs() < 1e-3);
     let scale = match logical.iter().find(|l| !l.5.iter().any(|spec| spec.0 == connector)) {
@@ -193,8 +195,10 @@ pub async fn place_virtual(conn: &zbus::Connection, connector: &str, scale: f64,
     };
     let size = if layout_logical { ((mode.1 as f64 / scale).round() as i32, (mode.2 as f64 / scale).round() as i32) } else { (mode.1, mode.2) };
     let at = place
-        .and_then(|p| spot(p, size, &real))
-        .or_else(|| spot(&default_place(&real)?, size, &real))
+        .and_then(|p| spot(p, size, &others))
+        .or_else(|| spot(&default_place(&real)?, size, &others))
+        // Right of everything, another virtual monitor included (one being replaced, there still).
+        .or_else(|| spot(&default_place(&others)?, size, &others))
         .ok_or_else(|| anyhow!("no real monitor to put {connector} beside"))?;
     let mut config = Vec::new();
     for l in &logical {
@@ -457,6 +461,17 @@ mod place_tests {
         assert_eq!(spot(&Place { anchor: "HDMI-1".into(), ..p }, (744, 1133), &real), None);
         // Not touching any: no place.
         assert_eq!(place_of((5000, 0, 100, 100), &real), None);
+    }
+
+    #[test]
+    fn it_is_not_put_on_the_virtual_monitor_it_replaces() {
+        let real = [mon("DP-3", (0, 0, 1920, 1080)), mon("DP-1", (1920, 0, 1920, 1080))];
+        let mut others = real.to_vec();
+        others.push(mon("Meta-0", (3840, 0, 744, 1133)));
+        let p = default_place(&real).unwrap();
+        assert_eq!(spot(&p, (1133, 744), &real), Some((3840, 0)));
+        assert_eq!(spot(&p, (1133, 744), &others), None, "the old one is there");
+        assert_eq!(spot(&default_place(&others).unwrap(), (1133, 744), &others), Some((4584, 0)));
     }
 
     #[test]
