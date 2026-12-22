@@ -1471,7 +1471,16 @@ fn carried_frame(at: (f64, f64), size: (i32, i32), to: (i32, i32, i32, i32)) -> 
 async fn carry_windows(s: &crate::shell::Client, windows: Vec<Carried>, to: (i32, i32, i32, i32)) {
     for (id, at, size, maximized) in &windows {
         let (x, y, w, h) = carried_frame(*at, *size, to);
+        // GNOME moves a maximized window only once it is not (staging found the same): each step
+        // once the one before has landed.
+        let Some((mut now, _)) = s.frame_state(*id).await else { continue };
+        if now.maximized {
+            s.set_maximized(*id, false).await;
+            let r = settled_frame(s, *id, now).await;
+            now = crate::shell::Frame { x: r.0, y: r.1, width: r.2, height: r.3, maximized: false };
+        }
         if s.move_resize(*id, x, y, w, h).await && *maximized {
+            settled_frame(s, *id, now).await;
             s.set_maximized(*id, true).await;
         }
     }
