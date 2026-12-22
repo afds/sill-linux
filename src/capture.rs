@@ -1408,24 +1408,29 @@ async fn stage_window(
     let cancelled = || cancel.load(Ordering::Relaxed);
     // Each step once the one before has landed: an unmaximize lands after a move made at once, and
     // GNOME holds a size to the monitor the window is on, so it moves there first, then is sized.
+    // Its way back is kept from the first change on, so a staging cut short still undoes it.
     let rect = |r: crate::restore::Rect| crate::shell::Frame { x: r.0, y: r.1, width: r.2, height: r.3, maximized: false };
+    let way_back = |r: crate::restore::Rect| Some(crate::restore::fitted(prior, before, r, (r.2, r.3)));
+    let mut record = prior;
     let mut now = before;
     if before.maximized && !cancelled() {
         s.set_maximized(id, false).await;
-        now = rect(settled_frame(s, id, before).await);
+        let r = settled_frame(s, id, before).await;
+        (now, record) = (rect(r), way_back(r));
     }
     if cancelled() {
-        return (None, Err(None));
+        return (record, Err(None));
     }
     if !s.move_resize(id, x, y, now.width, now.height).await {
-        return (None, Err(Some("the extension did not move it")));
+        return (record, Err(Some("the extension did not move it")));
     }
-    now = rect(settled_frame(s, id, now).await);
+    let r = settled_frame(s, id, now).await;
+    (now, record) = (rect(r), way_back(r));
     if cancelled() {
-        return (None, Err(None));
+        return (record, Err(None));
     }
     if !s.move_resize(id, x, y, w, h).await {
-        return (None, Err(Some("the extension did not size it")));
+        return (record, Err(Some("the extension did not size it")));
     }
     let after = settled_frame(s, id, now).await;
     println!("Virtual Display: window {id} on its own monitor, {}×{} pt (asked {w}×{h}).", after.2, after.3);

@@ -119,6 +119,14 @@ mod tests {
     }
 
     #[test]
+    fn a_staging_cut_short_after_the_unmaximize_still_goes_back() {
+        // Virtual Display unmaximized it (to 1280×720 at 0,32), then stopped: maximized again.
+        let original = Frame { maximized: true, ..f(0, 32, 1920, 1048) };
+        let r = fitted(None, original, (0, 32, 1280, 720), (1280, 720));
+        assert_eq!(decide(&r, Some((f(0, 32, 1280, 720), false))), Decision::Restore(original, true));
+    }
+
+    #[test]
     fn the_rule() {
         let original = f(100, 100, 800, 600);
         let r = fitted(None, original, (100, 100, 1180, 760), (1180, 760));
