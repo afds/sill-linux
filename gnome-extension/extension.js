@@ -249,7 +249,8 @@ class Service {
         }
         if (monitor !== w.get_monitor())
             w.move_to_monitor(monitor);
-        const a = w.get_work_area_for_monitor(monitor);
+        // A virtual monitor (ours) whole: a dock may sit there a moment until dropVirtualDock runs.
+        const a = virtualMonitor(monitor) ? global.display.get_monitor_geometry(monitor) : w.get_work_area_for_monitor(monitor);
         width = Math.min(width, a.width);
         height = Math.min(height, a.height);
         x = Math.max(a.x, Math.min(x, a.x + a.width - width));
