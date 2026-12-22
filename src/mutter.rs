@@ -171,8 +171,8 @@ pub fn default_place(real: &[Monitor]) -> Option<Place> {
 
 /// Puts the virtual monitor `connector` at `scale` and at `place` (else right of the real ones),
 /// the real monitors kept where they are relative to each other, for this session only (Mutter's
-/// temporary method: nothing saved to monitors.xml). Its new top left corner.
-pub async fn place_virtual(conn: &zbus::Connection, connector: &str, scale: f64, place: Option<&Place>) -> Result<(i32, i32)> {
+/// temporary method: nothing saved to monitors.xml). Where it is now (x, y, width, height).
+pub async fn place_virtual(conn: &zbus::Connection, connector: &str, scale: f64, place: Option<&Place>) -> Result<(i32, i32, i32, i32)> {
     const DC: &str = "org.gnome.Mutter.DisplayConfig";
     let reply = conn.call_method(Some(DC), "/org/gnome/Mutter/DisplayConfig", Some(DC), "GetCurrentState", &()).await?;
     let (serial, monitors, logical, props): (u32, Vec<MonitorInfo>, Vec<Logical>, HashMap<String, OwnedValue>) = reply.body().deserialize()?;
@@ -208,7 +208,7 @@ pub async fn place_virtual(conn: &zbus::Connection, connector: &str, scale: f64,
     conn.call_method(Some(DC), "/org/gnome/Mutter/DisplayConfig", Some(DC), "ApplyMonitorsConfig", &(serial, 1u32, config, HashMap::<String, Value>::new()))
         .await
         .context("DisplayConfig.ApplyMonitorsConfig")?;
-    Ok((at.0 - min_x, at.1 - min_y))
+    Ok((at.0 - min_x, at.1 - min_y, size.0, size.1))
 }
 
 /// The Desktop's stops, in the button's order (Sill's `DesktopDisplays.candidates`): left to

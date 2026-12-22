@@ -1260,22 +1260,27 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
 /// Mutter makes a virtual monitor (Meta-0…) once the pipeline takes its stream, at scale 1: it is
 /// set to 2, so its points are the device's. Found by its size at scale 1 (Mutter reuses the name
 /// of the one it replaces, which is at 2 and another size). Its origin; None after 5 s.
+/// The virtual monitor last made, as it was placed: the Virtual Desktop's pointer is judged against it.
+static VIRTUAL_RECT: std::sync::Mutex<Option<(i32, i32, i32, i32)>> = std::sync::Mutex::new(None);
+
 async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize, place_path: Option<std::path::PathBuf>) -> Option<(i32, i32)> {
     let place = place_path.and_then(|p| std::fs::read(p).ok()).and_then(|d| serde_json::from_slice::<crate::mutter::Place>(&d).ok());
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let monitors = crate::mutter::monitors(&conn).await.unwrap_or_default();
         let Some(new) = monitors.into_iter().find(|x| x.connector.starts_with("Meta-") && (x.rect.2, x.rect.3) == (m.width, m.height)) else { continue };
-        return match crate::mutter::place_virtual(&conn, &new.connector, 2.0, place.as_ref()).await {
-            Ok(at) => {
-                println!("Virtual monitor: {}, {}×{} pt at {} Hz, at {},{}.", new.connector, m.width / 2, m.height / 2, m.hz, at.0, at.1);
-                Some(at)
+        let rect = match crate::mutter::place_virtual(&conn, &new.connector, 2.0, place.as_ref()).await {
+            Ok(r) => {
+                println!("Virtual monitor: {}, {}×{} pt at {} Hz, at {},{}.", new.connector, m.width / 2, m.height / 2, m.hz, r.0, r.1);
+                r
             }
             Err(e) => {
                 println!("Virtual monitor: {} stays at scale 1 where Mutter put it ({e:#}).", new.connector);
-                Some((new.rect.0, new.rect.1))
+                new.rect
             }
         };
+        *VIRTUAL_RECT.lock().unwrap() = Some(rect);
+        return Some((rect.0, rect.1));
     }
     println!("Virtual monitor: it did not appear within 5 s.");
     None
@@ -1513,6 +1518,8 @@ async fn watch_pointer(server: Server, shell: crate::shell::Client, desktop: Opt
         let Some((p, frame)) = shell.pointer_over(if monitor.is_some() { 0 } else { window.unwrap_or(0) }).await else { continue };
         let rect = match (monitor, window) {
             (Some(m), _) => Some((m.rect.0 as f64, m.rect.1 as f64, m.rect.2 as f64, m.rect.3 as f64)),
+            // No window: its own monitor.
+            (None, Some(VIRTUAL_DESKTOP)) => VIRTUAL_RECT.lock().unwrap().map(|r| (r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64)),
             (None, Some(_)) => frame,
             (None, None) => DESKTOP_RECT.lock().unwrap().map(|r| (r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64)).or(desktop),
         };
