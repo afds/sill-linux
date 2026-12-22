@@ -286,6 +286,8 @@ pub struct Stream {
     pub size: Option<(i32, i32)>,
     /// A virtual monitor's size in pixels, as asked (its frames have it).
     pub pixels: Option<(i32, i32)>,
+    /// The window it records (RecordWindow), if it is one.
+    pub window: Option<u64>,
     /// A virtual monitor's: Mutter takes absolute positions on it in its points (a monitor's in its
     /// pixels), as `meta_screen_cast_virtual_stream_transform_position` adds no scale.
     pub in_points: bool,
@@ -326,6 +328,10 @@ impl Session {
         let mut props: HashMap<&str, Value> = HashMap::new();
         props.insert("cursor-mode", Value::from(cursor));
         let in_points = matches!(source, Source::Virtual);
+        let window = match source {
+            Source::Window(id) => Some(id),
+            _ => None,
+        };
         let reply = match source {
             Source::Monitor(connector) => {
                 self.conn.call_method(Some(SC), self.sc.as_ref(), Some(SC_SESSION), "RecordMonitor", &(connector, props)).await
@@ -360,7 +366,7 @@ impl Session {
         let stream = zbus::Proxy::new(&self.conn, SC, path.clone(), SC_STREAM).await?;
         let params: HashMap<String, OwnedValue> = stream.get_property("Parameters").await.unwrap_or_default();
         let size = params.get("size").and_then(|v| <(i32, i32)>::try_from(v.clone()).ok());
-        Ok(Stream { path, node, size, pixels: None, in_points })
+        Ok(Stream { path, node, size, pixels: None, window, in_points })
     }
 
     /// Stops one recorded stream (a window that is no longer streamed).

@@ -2226,13 +2226,15 @@ fn points_per_pixel(stream: &crate::mutter::Stream, captured: Option<(f64, f64)>
 const SCROLL_SPEED: f64 = 0.75;
 
 /// Scrolls are worked out in the captured picture's pixels and GNOME takes them in logical pixels
-/// (points): a monitor or window at scale 2 would scroll twice the finger's way.
-fn scroll_scale(stream: &crate::mutter::Stream, captured: Option<(f64, f64)>, placed: Option<(i32, i32, i32, i32)>) -> f64 {
+/// (points): a monitor or window at scale 2 would scroll twice the finger's way. `window`: a
+/// window stream's buffer width in points now (its size when the stream began is out of date once
+/// Aa resizes it).
+fn scroll_scale(stream: &crate::mutter::Stream, captured: Option<(f64, f64)>, placed: Option<(i32, i32, i32, i32)>, window: Option<i32>) -> f64 {
     if stream.in_points {
         return points_per_pixel(stream, captured, placed);
     }
-    match (stream.size, captured) {
-        (Some((w, _)), Some((cw, _))) if w > 0 && cw > 0.0 => w as f64 / cw,
+    match (window.or(stream.size.map(|s| s.0)), captured) {
+        (Some(w), Some((cw, _))) if w > 0 && cw > 0.0 => w as f64 / cw,
         _ => 1.0,
     }
 }
@@ -2266,7 +2268,8 @@ async fn perform(sink: &InputSink, action: &Action) -> Result<()> {
                 Action::RelMotion { dx, dy } => session.motion_relative(dx, dy).await,
                 Action::Button { button, pressed } => session.button(button, pressed).await,
                 Action::Axis { dx, dy } => {
-                    let k = scroll_scale(&stream, captured_size(), *VIRTUAL_RECT.lock().unwrap()) * SCROLL_SPEED;
+                    let window = stream.window.and_then(|id| FRAME_INSETS.lock().unwrap().filter(|(w, _)| *w == id).map(|(_, i)| i.width));
+                    let k = scroll_scale(&stream, captured_size(), *VIRTUAL_RECT.lock().unwrap(), window) * SCROLL_SPEED;
                     session.axis(dx * k, dy * k, AXIS_SOURCE_FINGER).await
                 }
                 Action::AxisStop => session.axis(0.0, 0.0, AXIS_SOURCE_FINGER | AXIS_FINISH).await,
@@ -2331,15 +2334,18 @@ mod tests {
             node: 1,
             size,
             pixels,
+            window: None,
             in_points,
         };
         // A monitor at scale 2: 1920×1080 pt, captured at 3840×2160 px: half.
-        assert_eq!(super::scroll_scale(&stream(false, Some((1920, 1080)), None), Some((3840.0, 2160.0)), None), 0.5);
+        assert_eq!(super::scroll_scale(&stream(false, Some((1920, 1080)), None), Some((3840.0, 2160.0)), None, None), 0.5);
         // The Virtual Desktop placed at scale 2.
-        assert_eq!(super::scroll_scale(&stream(true, Some((1089, 800)), Some((2178, 1600))), Some((2178.0, 1600.0)), Some((0, 0, 1089, 800))), 0.5);
+        assert_eq!(super::scroll_scale(&stream(true, Some((1089, 800)), Some((2178, 1600))), Some((2178.0, 1600.0)), Some((0, 0, 1089, 800)), None), 0.5);
         // A stream that says no size, or no frame yet: as it is.
-        assert_eq!(super::scroll_scale(&stream(false, None, None), Some((3840.0, 2160.0)), None), 1.0);
-        assert_eq!(super::scroll_scale(&stream(false, Some((1920, 1080)), None), None, None), 1.0);
+        assert_eq!(super::scroll_scale(&stream(false, None, None), Some((3840.0, 2160.0)), None, None), 1.0);
+        assert_eq!(super::scroll_scale(&stream(false, Some((1920, 1080)), None), None, None, None), 1.0);
+        // A window picked at 1920 pt, then fitted by Aa to 800 pt (1600 px): its width now counts.
+        assert_eq!(super::scroll_scale(&stream(false, Some((1920, 1080)), None), Some((1600.0, 1200.0)), None, Some(800)), 0.5);
     }
 
     #[test]
@@ -2349,6 +2355,7 @@ mod tests {
             node: 1,
             size: Some((1089, 800)),
             pixels: Some((2178, 1600)),
+            window: None,
             in_points,
         };
         let placed = Some((0, 0, 1089, 800));
