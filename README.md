@@ -127,12 +127,14 @@ notification, and in a terminal it is printed too (with a QR code if `qrencode` 
 sill-linux [--port N] [--name NAME] [--open | --plain] [--no-advertise] [--view-only]
            [--show-cursor] [--keep-all-taps] [--choose-screen] [--portal] [--monitor CONNECTOR]
            [--no-notifications] [--no-clipboard] [--no-remote] [--command-key ctrl|super]
-           [--keep-streaming SECONDS] [--no-audio] [--forget-devices]
+           [--keep-streaming SECONDS] [--no-audio] [--lock-when-left 5|30] [--forget-devices]
 ```
 
 - `--keep-streaming 60` (the default): the stream goes on that long after the last device
   leaves. The app closes its connection while it is in the background, and back within that time
   it is on the same window again instead of the Desktop. `0` stops at once.
+- `--lock-when-left 30` locks this session 30 s (or 5) after the last device leaves, unless one
+  comes back first. Off by default.
 
 - `--monitor DP-3` picks another monitor on GNOME (the primary by default).
 - `--portal` uses the desktop portal even on GNOME (the desktop only).

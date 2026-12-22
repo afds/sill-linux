@@ -251,6 +251,8 @@ pub struct Server {
     gestures: Arc<std::sync::atomic::AtomicBool>,
     /// How long the stream outlives the last device (`--keep-streaming`).
     keep_streaming: Duration,
+    /// Lock the session this long after the last device leaves (`--lock-when-left`), with this.
+    lock_after: Option<(Duration, Arc<dyn Fn() + Send + Sync>)>,
 }
 
 impl Server {
@@ -291,7 +293,14 @@ impl Server {
             clipboard: Arc::new(Mutex::new(None)),
             gestures: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             keep_streaming: Duration::ZERO,
+            lock_after: None,
         }
+    }
+
+    /// `lock` runs `wait` after the last device leaves, unless one comes back first.
+    pub fn lock_after(mut self, wait: Duration, lock: impl Fn() + Send + Sync + 'static) -> Server {
+        self.lock_after = Some((wait, Arc::new(lock)));
+        self
     }
 
     /// The stream outlives the last device by this long: the app closes its connection when it
@@ -1217,6 +1226,23 @@ impl Server {
             let _ = tx.send(InputCmd::Left(id));
         }
         println!("Client left: {} ({reason})", c.label);
+        if st.clients.is_empty() {
+            // Any device since then (and maybe gone again, with its own wait) cancels a wait below.
+            st.left_at += 1;
+        }
+        if let Some((wait, lock)) = self.lock_after.clone().filter(|_| st.clients.is_empty()) {
+            println!("Locking: in {} s unless a device comes back.", wait.as_secs());
+            let (state, left_at) = (self.state.clone(), st.left_at);
+            thread::spawn(move || {
+                thread::sleep(wait);
+                let st = state.lock().unwrap();
+                if st.clients.is_empty() && st.left_at == left_at {
+                    drop(st);
+                    println!("Locking: no device came back.");
+                    lock();
+                }
+            });
+        }
         if st.clients.is_empty() && st.active != StreamSource::None {
             if self.keep_streaming.is_zero() {
                 Self::stop_unwatched(&mut st, &self.control);
@@ -1226,14 +1252,12 @@ impl Server {
                 if matches!(st.active, StreamSource::Window(_)) {
                     let _ = self.control.send(Control::Unfit);
                 }
-                st.left_at += 1;
                 let left_at = st.left_at;
                 println!("Streaming: kept for {} s for a device to come back.", self.keep_streaming.as_secs());
                 let (state, control, wait) = (self.state.clone(), self.control.clone(), self.keep_streaming);
                 thread::spawn(move || {
                     thread::sleep(wait);
                     let mut st = state.lock().unwrap();
-                    // A device came meanwhile (and maybe left again, with its own wait).
                     if st.clients.is_empty() && st.left_at == left_at && st.active != StreamSource::None {
                         Self::stop_unwatched(&mut st, &control);
                     }
@@ -1569,6 +1593,32 @@ mod tests {
         drop(s);
         assert!(!stops(Duration::from_millis(300)));
         assert!(stops(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn the_session_locks_unless_a_device_comes_back() {
+        let (ctx, _crx) = smpsc::channel();
+        let (ltx, lrx) = smpsc::channel();
+        let ltx = Mutex::new(ltx);
+        let server = Server::new("test host".into(), ctx, Door::Plain, None)
+            .lock_after(Duration::from_millis(600), move || ltx.lock().unwrap().send(()).unwrap());
+        let addr = server.listen(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let connect = || {
+            let mut s = StdStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            read_until(&mut s, kind::WINDOW_LIST);
+            s
+        };
+        // Back within the wait: no lock.
+        drop(connect());
+        thread::sleep(Duration::from_millis(300));
+        let s = connect();
+        assert!(lrx.recv_timeout(Duration::from_millis(700)).is_err(), "locked while a device was back");
+        // Gone for good: one lock, once the wait is over.
+        drop(s);
+        assert!(lrx.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(lrx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert!(lrx.recv_timeout(Duration::from_millis(800)).is_err());
     }
 
     #[test]

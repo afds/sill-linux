@@ -10,7 +10,7 @@ use std::sync::mpsc;
 const USAGE: &str = "usage: sill-linux [--port N] [--name NAME] [--open | --plain] [--no-advertise]
                   [--view-only | --command-key ctrl|super] [--show-cursor] [--keep-all-taps]
                   [--choose-screen] [--no-notifications] [--portal] [--monitor CONNECTOR] [--no-clipboard]
-                  [--no-remote] [--keep-streaming SECONDS] [--no-audio]
+                  [--no-remote] [--keep-streaming SECONDS] [--no-audio] [--lock-when-left 5|30]
        sill-linux --install-service [options above]   run in the background, from login on
        sill-linux --uninstall-service
        sill-linux --install-extension                 GNOME: list single windows in the app's bar
@@ -34,6 +34,8 @@ const USAGE: &str = "usage: sill-linux [--port N] [--name NAME] [--open | --plai
   --no-audio        send this machine's sound to no device (on: while the app's Send Audio is on)
   --keep-streaming S  keep streaming S seconds after the last device leaves (default 60; 0: stop
                     at once), so the app back from the background is on the same window again
+  --lock-when-left S  lock this session S seconds (5 or 30) after the last device leaves, unless
+                    one comes back first (default: never)
   --forget-devices  remove every paired device, then exit
 
 By default the door speaks TLS and a device pairs once with a code this terminal shows (TXT p=1),
@@ -64,13 +66,14 @@ struct Args {
     extension: bool,
     clipboard: bool,
     keep_streaming: u64,
+    lock_when_left: Option<u64>,
     audio: bool,
     /// The arguments to keep in the service's command line.
     pass: Vec<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { port: 47460, name: hostname(), advertise: true, mode: Mode::Paired, forget: false, input: Some(CommandKey::Ctrl), show_cursor: false, keep_all_taps: false, choose_screen: false, notifications: true, portal: false, monitor: None, service: None, extension: false, clipboard: true, keep_streaming: 60, audio: true, pass: Vec::new() };
+    let mut a = Args { port: 47460, name: hostname(), advertise: true, mode: Mode::Paired, forget: false, input: Some(CommandKey::Ctrl), show_cursor: false, keep_all_taps: false, choose_screen: false, notifications: true, portal: false, monitor: None, service: None, extension: false, clipboard: true, keep_streaming: 60, lock_when_left: None, audio: true, pass: Vec::new() };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut taken = None;
@@ -107,6 +110,13 @@ fn parse_args() -> Result<Args, String> {
                 if a.keep_streaming > 3600 {
                     return Err("--keep-streaming is at most 3600 seconds".into());
                 }
+            }
+            "--lock-when-left" => {
+                a.lock_when_left = Some(match value("--lock-when-left")?.as_str() {
+                    "5" => 5,
+                    "30" => 30,
+                    _ => return Err("--lock-when-left is 5 or 30 seconds".into()),
+                })
             }
             "--no-remote" => sill_linux::remote::set_enabled(false),
             "--install-service" => {
@@ -218,8 +228,11 @@ fn main() {
     };
 
     let (control_tx, control_rx) = mpsc::channel::<Control>();
-    let server = Server::new(args.name.clone(), control_tx, door.clone(), Some(state.join("settings.json")))
+    let mut server = Server::new(args.name.clone(), control_tx, door.clone(), Some(state.join("settings.json")))
         .keep_streaming(std::time::Duration::from_secs(args.keep_streaming));
+    if let Some(s) = args.lock_when_left {
+        server = server.lock_after(std::time::Duration::from_secs(s), sill_linux::mutter::lock_screen);
+    }
     let addr = match server.listen(SocketAddr::from((Ipv6Addr::UNSPECIFIED, args.port))) {
         Ok(a) => a,
         Err(e) => {
