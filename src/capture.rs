@@ -2085,7 +2085,8 @@ async fn run_input(
 /// `placed`: the virtual monitor's logical rectangle once it is placed (before, Mutter has it at
 /// scale 1: its points are its pixels).
 fn points_per_pixel(stream: &crate::mutter::Stream, captured: Option<(f64, f64)>, placed: Option<(i32, i32, i32, i32)>) -> f64 {
-    let pixels = captured.filter(|c| c.0 > 0.0).map(|c| c.0);
+    // Before its first frame (a new stream's starts at none), the pixels it was asked for.
+    let pixels = captured.filter(|c| c.0 > 0.0).map(|c| c.0).or(stream.pixels.map(|p| p.0 as f64));
     match (stream.in_points, placed, pixels) {
         (true, Some(r), Some(w)) if w > 0.0 => r.2 as f64 / w,
         _ => 1.0,
@@ -2167,5 +2168,6 @@ mod tests {
         assert_eq!(super::points_per_pixel(&stream(false), Some((3840.0, 2160.0)), None), 1.0, "a monitor's are its pixels");
         assert_eq!(super::points_per_pixel(&stream(true), Some((2178.0, 1600.0)), Some((0, 0, 2178, 1600))), 1.0, "scale 2 refused: at 1");
         assert_eq!(super::points_per_pixel(&stream(true), Some((2178.0, 1600.0)), None), 1.0, "not placed yet: Mutter's scale 1");
+        assert_eq!(super::points_per_pixel(&stream(true), None, placed), 0.5, "no frame yet: the pixels asked for");
     }
 }
