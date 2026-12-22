@@ -910,7 +910,7 @@ async fn mutter_session(server: Server, input: Option<CommandKey>) -> Result<(Po
     // has loaded it (it then ran without windows until restarted).
     server.set_virtual_available();
     tokio::spawn(with_extension(server.clone(), conn.clone(), connector.clone(), cursor, rect, rec_tx.clone()));
-    tokio::spawn(recorder(server, conn, connector, shown.clone(), None, cursor, rec_rx));
+    tokio::spawn(recorder(server, conn, connector, shown.clone(), None, cursor, rec_tx.clone(), rec_rx));
     Ok((cast, input_tx, rec_tx, shown))
 }
 
@@ -1018,7 +1018,13 @@ enum RecReq {
     Locked(mpsc::Sender<bool>),
     /// The extension runs now.
     Shell(crate::shell::Client),
+    /// The staging numbered so has ended (its result is the task's).
+    StagingDone(u64),
 }
+
+/// What a staging changed (the window's way back, once anything moved) and how it went: Err(None)
+/// when it was cancelled.
+type Staged = (u64, Option<crate::restore::Record>, std::result::Result<(), Option<&'static str>>);
 
 /// An app launched from a device, and when: its first window listed within `LAUNCH_WAIT` is picked.
 static PENDING_LAUNCH: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
@@ -1037,7 +1043,8 @@ type Shown = Arc<std::sync::Mutex<Option<(Arc<crate::mutter::Session>, crate::mu
 /// Owns what is shown: a fresh session for every switch, the Desktop's too (Mutter starts no
 /// stream added to a session already running, and a new consumer of a running stream gets no
 /// first frame until something on it changes), the old one stopped once the new one runs.
-async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: String, shown: Shown, mut shell: Option<crate::shell::Client>, cursor: u32, mut rx: UnboundedReceiver<RecReq>) {
+#[allow(clippy::too_many_arguments)]
+async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: String, shown: Shown, mut shell: Option<crate::shell::Client>, cursor: u32, me: Recorder, mut rx: UnboundedReceiver<RecReq>) {
     let cast = |s: &crate::mutter::Stream, mode| PortalCast { fd: None, node: s.node, size: s.size, mode };
     // Windows Aa sized: each goes back once it no longer streams, by Sill for Mac's rule
     // (`restore.rs`, issue #57).
@@ -1073,8 +1080,37 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
             }
         }
     }
+    // A staging under way (Virtual Display) runs on its own, so the recorder answers meanwhile; a
+    // new pick, a release or the session's close cancels it and first takes what it changed.
+    let mut staging: Option<(u64, tokio::task::JoinHandle<Staged>, Arc<std::sync::atomic::AtomicBool>)> = None;
+    let mut stagings = 0u64;
+    let take_staged = |done: Option<Staged>, fitted: &mut HashMap<u64, crate::restore::Record>, staged: &mut Option<u64>| {
+        let Some((id, record, result)) = done else { return };
+        if let Some(r) = record {
+            fitted.insert(id, r);
+        }
+        match result {
+            Ok(()) => *staged = Some(id),
+            Err(None) => {}
+            Err(Some(why)) => {
+                println!("Virtual Display: window {id} streams as it is ({why}).");
+                server.stage_failed(id);
+            }
+        }
+    };
     while let Some(req) = rx.recv().await {
+        let ends_staging = match req {
+            // An older one's (cancelled, taken already) is not this one's.
+            RecReq::StagingDone(n) => staging.as_ref().is_some_and(|(m, ..)| *m == n),
+            RecReq::Record(..) | RecReq::Release | RecReq::Close => true,
+            _ => false,
+        };
+        if ends_staging && let Some((_, task, cancel)) = staging.take() {
+            cancel.store(true, Ordering::Relaxed);
+            take_staged(task.await.ok(), &mut fitted, &mut staged);
+        }
         match req {
+            RecReq::StagingDone(_) => {}
             RecReq::Launch(app) => {
                 let Some(s) = &shell else { continue };
                 // A running app is raised (its window then picked), else started.
@@ -1230,7 +1266,9 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                             stream.size = Some((m.width / 2, m.height / 2));
                             stream.pixels = Some((m.width, m.height));
                             if virtual_desktop {
-                                tokio::spawn(scale_virtual(conn.clone(), m, server.virtual_place_path()));
+                                let path = server.virtual_place_path();
+                                let conn = conn.clone();
+                                tokio::spawn(async move { scale_virtual(conn, m, path, &std::sync::atomic::AtomicBool::new(false)).await });
                             }
                         }
                         // Too late (`record` gave up): kept, it would hold GNOME's indicator up.
@@ -1243,13 +1281,16 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                             session.stop().await;
                         }
                         if let (Some((id, m, before)), Some(s)) = (stage, &shell) {
-                            match stage_window(&conn, s, id, m, before, &mut fitted, server.virtual_place_path()).await {
-                                Ok(()) => staged = Some(id),
-                                Err(why) => {
-                                    println!("Virtual Display: window {id} streams as it is ({why}).");
-                                    server.stage_failed(id);
-                                }
-                            }
+                            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let (conn, s, prior, path, me, stop) = (conn.clone(), s.clone(), fitted.get(&id).copied(), server.virtual_place_path(), me.clone(), cancel.clone());
+                            stagings += 1;
+                            let n = stagings;
+                            let task = tokio::spawn(async move {
+                                let (record, result) = stage_window(&conn, &s, id, m, before, prior, path, &stop).await;
+                                let _ = me.send(RecReq::StagingDone(n));
+                                (id, record, result)
+                            });
+                            staging = Some((n, task, cancel));
                         }
                     }
                     Err(e) => {
@@ -1284,10 +1325,13 @@ static VIRTUAL_RECT: std::sync::Mutex<Option<(i32, i32, i32, i32)>> = std::sync:
 /// set to 2, so its points are the device's. Found by its size at scale 1 (Mutter reuses the name
 /// of the one it replaces, which is at 2 and another size). Where it is (logical x, y, width,
 /// height); None after 5 s.
-async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize, place_path: Option<std::path::PathBuf>) -> Option<(i32, i32, i32, i32)> {
+async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize, place_path: Option<std::path::PathBuf>, cancel: &std::sync::atomic::AtomicBool) -> Option<(i32, i32, i32, i32)> {
     let place = place_path.and_then(|p| std::fs::read(p).ok()).and_then(|d| serde_json::from_slice::<crate::mutter::Place>(&d).ok());
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let monitors = crate::mutter::monitors(&conn).await.unwrap_or_default();
         let Some(new) = monitors.into_iter().find(|x| x.connector.starts_with("Meta-") && (x.rect.2, x.rect.3) == (m.width, m.height)) else { continue };
         let rect = match crate::mutter::place_virtual(&conn, &new.connector, 2.0, place.as_ref()).await {
@@ -1340,41 +1384,52 @@ async fn settled_frame(s: &crate::shell::Client, id: u64, before: crate::shell::
 }
 
 /// Virtual Display: the window onto its monitor (once there), filling it, unmaximized; recorded as
-/// Aa's fits are, so it goes back where it was (`before`) when it stops streaming there.
+/// Aa's fits are (from `prior`), so it goes back where it was (`before`) when it stops streaming
+/// there. `cancel`: stop between steps (a new pick came).
+#[allow(clippy::too_many_arguments)]
 async fn stage_window(
     conn: &ashpd::zbus::Connection,
     s: &crate::shell::Client,
     id: u64,
     m: VirtualSize,
     before: (crate::shell::Frame, bool),
-    fitted: &mut HashMap<u64, crate::restore::Record>,
+    prior: Option<crate::restore::Record>,
     place_path: Option<std::path::PathBuf>,
-) -> std::result::Result<(), &'static str> {
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (Option<crate::restore::Record>, std::result::Result<(), Option<&'static str>>) {
     let (before, fullscreen) = before;
     if fullscreen {
-        return Err("it is full screen");
+        return (None, Err(Some("it is full screen")));
     }
     // Its points as it got them (at scale 1 when 2 was refused, its pixels).
-    let (x, y, w, h) = scale_virtual(conn.clone(), m, place_path).await.ok_or("its monitor did not appear within 5 s")?;
+    let Some((x, y, w, h)) = scale_virtual(conn.clone(), m, place_path, cancel).await else {
+        return (None, Err((!cancel.load(Ordering::Relaxed)).then_some("its monitor did not appear within 5 s")));
+    };
+    let cancelled = || cancel.load(Ordering::Relaxed);
     // Each step once the one before has landed: an unmaximize lands after a move made at once, and
     // GNOME holds a size to the monitor the window is on, so it moves there first, then is sized.
     let rect = |r: crate::restore::Rect| crate::shell::Frame { x: r.0, y: r.1, width: r.2, height: r.3, maximized: false };
     let mut now = before;
-    if before.maximized {
+    if before.maximized && !cancelled() {
         s.set_maximized(id, false).await;
         now = rect(settled_frame(s, id, before).await);
     }
+    if cancelled() {
+        return (None, Err(None));
+    }
     if !s.move_resize(id, x, y, now.width, now.height).await {
-        return Err("the extension did not move it");
+        return (None, Err(Some("the extension did not move it")));
     }
     now = rect(settled_frame(s, id, now).await);
+    if cancelled() {
+        return (None, Err(None));
+    }
     if !s.move_resize(id, x, y, w, h).await {
-        return Err("the extension did not size it");
+        return (None, Err(Some("the extension did not size it")));
     }
     let after = settled_frame(s, id, now).await;
     println!("Virtual Display: window {id} on its own monitor, {}×{} pt (asked {w}×{h}).", after.2, after.3);
-    fitted.insert(id, crate::restore::fitted(fitted.get(&id).copied(), before, after, (w, h)));
-    Ok(())
+    (Some(crate::restore::fitted(prior, before, after, (w, h))), Ok(()))
 }
 
 /// While a device is connected, this machine does not suspend by itself when idle (GNOME's
