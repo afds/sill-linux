@@ -1117,9 +1117,11 @@ impl Server {
 
     /// The monitor to stage the streamed window on now, if it is staged (the capture side asks as
     /// it records it); None before any viewport.
-    pub fn stage_size(&self) -> Option<VirtualSize> {
+    /// `mutter_id`: the window being recorded; None unless it is the one picked (a Record for one
+    /// picked before can come after another was).
+    pub fn stage_size(&self, mutter_id: u64) -> Option<VirtualSize> {
         let mut st = self.state.lock().unwrap();
-        if !Self::staged(&st) {
+        if !Self::staged(&st) || Self::active_mutter_id(&st) != Some(mutter_id) {
             return None;
         }
         let size = VirtualSize::window(st.viewport.as_ref()?, st.settings.max_fps);
@@ -1974,7 +1976,8 @@ mod tests {
         // Remake, not Start: after a stop the capture side still holds this window as its source.
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
         assert_eq!(next_control(&crx, Duration::from_millis(300)), None, "no Fit: the stage sizes it");
-        assert_eq!(server.stage_size().map(|v| (v.width / 2, v.height / 2)), Some((1511, 992)));
+        assert_eq!(server.stage_size(77).map(|v| (v.width / 2, v.height / 2)), Some((1511, 992)));
+        assert_eq!(server.stage_size(88), None, "a Record for another window than the one picked");
         // Another Aa: made again; the same one: left as it is.
         s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":1133,"height":744,"scale":1.0}"#)).unwrap();
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
@@ -1983,11 +1986,11 @@ mod tests {
         // Staging failed: recorded again as a plain window, until it is picked anew.
         server.stage_failed(77);
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
-        assert_eq!(server.stage_size(), None);
+        assert_eq!(server.stage_size(77), None);
         pick(&mut s, br#"{"desktop":{}}"#);
         pick(&mut s, br#"{"window":{"_0":1}}"#);
         thread::sleep(Duration::from_millis(200));
-        assert!(server.stage_size().is_some());
+        assert!(server.stage_size(77).is_some());
     }
 
     #[test]
@@ -1999,7 +2002,7 @@ mod tests {
         s.write_all(&protocol::message(kind::CHANGE_SETTINGS, 0.0, false, br#"{"token":1,"virtualDisplay":false}"#)).unwrap();
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Fit(77, 1511, 992)));
-        assert_eq!(server.stage_size(), None);
+        assert_eq!(server.stage_size(77), None);
     }
 
     #[test]
@@ -2007,7 +2010,7 @@ mod tests {
         let (server, crx, mut s) = staging();
         s.write_all(&protocol::message(kind::SELECT_SOURCE, 0.0, false, br#"{"window":{"_0":1}}"#)).unwrap();
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
-        server.stage_size();
+        server.stage_size(77);
         // Aa Off: made again at the panel's size, and no Unfit (it would send the window home).
         s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":1133,"height":744}"#)).unwrap();
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
@@ -2026,7 +2029,7 @@ mod tests {
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(88))));
         server.stage_failed(77);
         assert_eq!(next_control(&crx, Duration::from_millis(300)), None, "window 77 no longer streams");
-        assert!(server.stage_size().is_some(), "88 is still staged");
+        assert!(server.stage_size(88).is_some(), "88 is still staged");
     }
 
     #[test]
@@ -2044,10 +2047,10 @@ mod tests {
         read_until(&mut s, kind::WINDOW_LIST);
         s.write_all(&protocol::message(kind::SELECT_SOURCE, 0.0, false, br#"{"window":{"_0":1}}"#)).unwrap();
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Start(Source::Window(77))), "no size yet: plain");
-        assert_eq!(server.stage_size(), None);
+        assert_eq!(server.stage_size(77), None);
         s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":1133,"height":744}"#)).unwrap();
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
-        assert!(server.stage_size().is_some());
+        assert!(server.stage_size(77).is_some());
     }
 
     #[test]

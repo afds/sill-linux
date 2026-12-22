@@ -1217,7 +1217,7 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                 // A window staged (Virtual Display): where it is now, read before its old monitor
                 // can go (Mutter would move it, which restoring takes for the person's move).
                 let stage = match (source, &shell, &monitor) {
-                    (Source::Window(id), Some(s), None) if !virtual_desktop => match server.stage_size() {
+                    (Source::Window(id), Some(s), None) if !virtual_desktop => match server.stage_size(id) {
                         Some(m) => s.frame_state(id).await.map(|f| (id, m, f)),
                         None => None,
                     },
