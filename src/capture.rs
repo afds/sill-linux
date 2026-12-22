@@ -1512,8 +1512,19 @@ async fn carry_windows(s: &crate::shell::Client, windows: Vec<Carried>, to: (i32
             let r = settled_frame(s, *id, now).await;
             now = crate::shell::Frame { x: r.0, y: r.1, width: r.2, height: r.3, maximized: false };
         }
-        if s.move_resize(*id, x, y, w, h).await && (*maximized || *full_screen) {
-            settled_frame(s, *id, now).await;
+        if !s.move_resize(*id, x, y, w, h).await {
+            continue;
+        }
+        let landed = settled_frame(s, *id, now).await;
+        // An app that keeps a minimum wider than the monitor may be put elsewhere by GNOME: once
+        // more at the monitor's corner, where it hangs over the edge, as a staged one does.
+        let on = |r: crate::restore::Rect| (to.0..to.0 + to.2).contains(&(r.0 + r.2 / 2)) && (to.1..to.1 + to.3).contains(&(r.1 + r.3 / 2));
+        if !on(landed) && !on((to.0, to.1, landed.2, landed.3)) {
+            println!("Virtual Desktop: window {id} keeps {}×{} pt, wider than its monitor; it may stay where GNOME put it.", landed.2, landed.3);
+        } else if !on(landed) {
+            s.move_resize(*id, to.0, to.1, landed.2, landed.3).await;
+        }
+        if *maximized || *full_screen {
             if *full_screen {
                 s.command("ToggleFullscreen", *id).await;
             } else {
