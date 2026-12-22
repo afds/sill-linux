@@ -1053,6 +1053,8 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
     let mut shown_desktop: Option<Vec<u64>> = None;
     // The window staged on a monitor of its own (Virtual Display), if one is.
     let mut staged: Option<u64> = None;
+    // Whether the Virtual Desktop is what streams (its windows go along when it is made again).
+    let mut desktop_virtual_shown = false;
     async fn restore(shell: &Option<crate::shell::Client>, fitted: &mut HashMap<u64, crate::restore::Record>, keep: Option<u64>) {
         use crate::restore::Decision;
         let Some(s) = shell else { return };
@@ -1250,6 +1252,13 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                 }
                 // While only the old virtual monitor is there.
                 let was_virtual = shown.lock().unwrap().as_ref().is_some_and(|(_, st)| st.in_points);
+                // The Virtual Desktop made again (the device turned): the windows on it now, to be put
+                // on the new one (GNOME moves them to a real monitor as the old one goes).
+                let virtual_rect = *VIRTUAL_RECT.lock().unwrap();
+                let carried = match (&shell, virtual_rect) {
+                    (Some(s), Some(r)) if virtual_desktop && desktop_virtual_shown && was_virtual => windows_on(s, r).await,
+                    _ => Vec::new(),
+                };
                 if was_virtual {
                     remember_place(&conn, server.virtual_place_path()).await;
                 }
@@ -1281,8 +1290,13 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                             stream.size = Some((m.width / 2, m.height / 2));
                             stream.pixels = Some((m.width, m.height));
                             if virtual_desktop {
-                                let (path, conn, before) = (server.virtual_place_path(), conn.clone(), before_virtual.clone());
-                                tokio::spawn(async move { scale_virtual(conn, m, before, path, &std::sync::atomic::AtomicBool::new(false)).await });
+                                let (path, conn, before, shell) = (server.virtual_place_path(), conn.clone(), before_virtual.clone(), shell.clone());
+                                tokio::spawn(async move {
+                                    let placed = scale_virtual(conn, m, before, path, &std::sync::atomic::AtomicBool::new(false)).await;
+                                    if let (Some(to), Some(s)) = (placed, shell) {
+                                        carry_windows(&s, carried, to).await;
+                                    }
+                                });
                             }
                         }
                         // Too late (`record` gave up): kept, it would hold GNOME's indicator up.
@@ -1290,6 +1304,7 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                             session.stop().await;
                             continue;
                         }
+                        desktop_virtual_shown = virtual_desktop;
                         let old = shown.lock().unwrap().replace((Arc::new(session), stream));
                         if let Some((session, old)) = old {
                             session.stop().await;
@@ -1421,6 +1436,47 @@ async fn remember_place(conn: &ashpd::zbus::Connection, path: Option<std::path::
     let Some(place) = virt.iter().find(|v| v.connector == ours).and_then(|v| crate::mutter::place_of(v.rect, &real)) else { return };
     if let Err(e) = crate::identity::write_private(&path, &serde_json::to_vec(&place).unwrap_or_default()) {
         eprintln!("Virtual monitor: could not save its place in {}: {e}", path.display());
+    }
+}
+
+/// A window on the Virtual Desktop as it was: its frame relative to the monitor's size, and
+/// whether it was maximized.
+type Carried = (u64, (f64, f64), (i32, i32), bool);
+
+/// The windows whose middle is on the monitor `r` (x, y, width, height).
+async fn windows_on(s: &crate::shell::Client, r: (i32, i32, i32, i32)) -> Vec<Carried> {
+    let mut out = Vec::new();
+    for w in s.list().await.unwrap_or_default() {
+        let Some((f, full_screen)) = s.frame_state(w.id).await else { continue };
+        let (cx, cy) = (f.x + f.width / 2, f.y + f.height / 2);
+        if full_screen || !(r.0..r.0 + r.2).contains(&cx) || !(r.1..r.1 + r.3).contains(&cy) {
+            continue;
+        }
+        let at = (((f.x - r.0) as f64 / r.2 as f64), ((f.y - r.1) as f64 / r.3 as f64));
+        out.push((w.id, at, (f.width, f.height), f.maximized));
+    }
+    out
+}
+
+/// Where a window at `at` (its corner's share of the old monitor) and `size` goes on the monitor
+/// `to`: the same share of it, shrunk to fit and kept inside.
+fn carried_frame(at: (f64, f64), size: (i32, i32), to: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let (w, h) = (size.0.min(to.2), size.1.min(to.3));
+    let x = to.0 + ((at.0 * to.2 as f64).round() as i32).clamp(0, to.2 - w);
+    let y = to.1 + ((at.1 * to.3 as f64).round() as i32).clamp(0, to.3 - h);
+    (x, y, w, h)
+}
+
+/// The Virtual Desktop's windows onto its new monitor `to`, maximized again where they were.
+async fn carry_windows(s: &crate::shell::Client, windows: Vec<Carried>, to: (i32, i32, i32, i32)) {
+    for (id, at, size, maximized) in &windows {
+        let (x, y, w, h) = carried_frame(*at, *size, to);
+        if s.move_resize(*id, x, y, w, h).await && *maximized {
+            s.set_maximized(*id, true).await;
+        }
+    }
+    if !windows.is_empty() {
+        println!("Virtual Desktop: {} window(s) moved onto its new monitor.", windows.len());
     }
 }
 
@@ -2209,6 +2265,16 @@ mod tests {
         let reused = mon("Meta-0", (0, 0, 1133, 744));
         assert_eq!(super::new_virtual(vec![reused.clone()], (1133, 744), std::slice::from_ref(&old)), Some(reused));
         assert_eq!(super::new_virtual(vec![old.clone()], (1133, 744), &[old]), None, "not made yet");
+    }
+
+    #[test]
+    fn the_virtual_desktops_windows_keep_their_place_when_it_turns() {
+        // Landscape 1089×800 to portrait 800×1218 at 0,134: a window a quarter across, 900 wide.
+        assert_eq!(super::carried_frame((0.25, 0.1), (900, 600), (0, 134, 800, 1218)), (0, 256, 800, 600));
+        // A small one keeps its share of the way.
+        assert_eq!(super::carried_frame((0.5, 0.5), (200, 100), (0, 134, 800, 1218)), (400, 743, 200, 100));
+        // Near the far edge: kept inside.
+        assert_eq!(super::carried_frame((0.9, 0.9), (300, 300), (0, 134, 800, 1218)), (500, 1052, 300, 300));
     }
 
     #[test]
