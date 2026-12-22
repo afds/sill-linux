@@ -1307,6 +1307,8 @@ async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize, place_path
 /// Keeps where the virtual monitor is now (the user may have moved it in Settings → Displays), so
 /// the next one is put there; before its session stops.
 async fn remember_place(conn: &ashpd::zbus::Connection, path: Option<std::path::PathBuf>) {
+    // It is about to go: the real monitors take back its room, so its rectangle would lie.
+    *VIRTUAL_RECT.lock().unwrap() = None;
     let Some(path) = path else { return };
     let monitors = crate::mutter::monitors(conn).await.unwrap_or_default();
     let (virt, real): (Vec<_>, Vec<_>) = monitors.into_iter().partition(|m| m.connector.starts_with("Meta-"));
@@ -1606,6 +1608,8 @@ async fn watch_windows(server: Server, shell: crate::shell::Client, conn: ashpd:
         // The monitors, looked at on every change and every 2 s (one could be plugged in).
         // The Virtual Desktop's own monitor is a stop of its own, never a display.
         let mut monitors = crate::mutter::monitors(&conn).await.unwrap_or_default();
+        // The virtual monitor moves as the layout around it changes (or is moved in Settings).
+        *VIRTUAL_RECT.lock().unwrap() = monitors.iter().find(|m| m.connector.starts_with("Meta-")).map(|m| m.rect);
         monitors.retain(|m| !m.connector.starts_with("Meta-"));
         if let Ok(main) = desktop_connector(&conn).await
             && main != desktop {
