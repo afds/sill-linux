@@ -20,8 +20,9 @@
 //   FrameState(t id) -> (iiiibbb) the frame (x, y, w, h), maximized, full screen, and whether the
 //                                 window exists
 //   WindowPid(t id) -> u          the window's process (0: none known), whose sound streams with it
-//   MoveResize(t id, i x, i y, i w, i h) -> b   kept inside the work area of the monitor at x, y
-//                                 (from 10; before, the window's own monitor), moved there first
+//   MoveResize(t id, i x, i y, i w, i h) -> b   kept inside the work area of its own monitor; onto
+//                                 or off a virtual monitor (from 10), the one at x, y, moved there
+//                                 first
 //   SetMaximized(t id, b on) -> b
 //   Thumbnail(t id, u maxSize) -> s   a PNG of the window's frame, at most maxSize on its longer
 //                                 side, in $XDG_RUNTIME_DIR/sill-linux/ (0700); "" when it has none
@@ -239,11 +240,14 @@ class Service {
         // that monitor first, as a size is held to the monitor a window is on.
         // The monitor that holds x, y; none (a corner off screen, or between monitors): its own
         // (get_monitor_index_for_rect would answer the primary one then).
+        // Only onto or off a virtual monitor (Virtual Display's staging and its way back): an Aa fit
+        // whose corner pokes onto the next monitor stays on its own.
         let monitor = w.get_monitor();
         for (let i = 0; i < global.display.get_n_monitors(); i++) {
             const g = global.display.get_monitor_geometry(i);
             if (x >= g.x && x < g.x + g.width && y >= g.y && y < g.y + g.height) {
-                monitor = i;
+                if (virtualMonitor(i) || virtualMonitor(monitor))
+                    monitor = i;
                 break;
             }
         }
