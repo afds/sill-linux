@@ -62,6 +62,8 @@ Still open (known, small):
 - Cursor kind (kind 50, a standard cursor or an app's own): only decides whether a hovering
   Pencil's pointer shows; a device without it takes every cursor as standard.
 - Darken this Mac's screen: an overlay on GNOME's stage would be recorded too.
+- The streamed app's menus on the device (kinds 24, 25, 27; older than 0.7, never built here):
+  tried over AT-SPI and skipped for now; findings and a proposal in `docs/menus.md`.
 
 ## Step 1: small and useful (done, 0.1.12)
 
