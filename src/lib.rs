@@ -15,6 +15,7 @@ pub mod pointer;
 pub mod restore;
 pub mod remote;
 pub mod settings;
+pub mod lock;
 pub mod notify;
 pub mod service;
 #[cfg(feature = "capture")]

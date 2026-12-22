@@ -231,7 +231,7 @@ fn main() {
     let mut server = Server::new(args.name.clone(), control_tx, door.clone(), Some(state.join("settings.json")))
         .keep_streaming(std::time::Duration::from_secs(args.keep_streaming));
     if let Some(s) = args.lock_when_left {
-        server = server.lock_after(std::time::Duration::from_secs(s), sill_linux::mutter::lock_screen);
+        server = server.lock_after(std::time::Duration::from_secs(s), sill_linux::lock::lock_screen);
     }
     let addr = match server.listen(SocketAddr::from((Ipv6Addr::UNSPECIFIED, args.port))) {
         Ok(a) => a,
