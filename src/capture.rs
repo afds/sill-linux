@@ -1638,6 +1638,30 @@ async fn watch_cursor(server: Server, shell: crate::shell::Client) {
     }
 }
 
+fn as_f64(r: (i32, i32, i32, i32)) -> (f64, f64, f64, f64) {
+    (r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64)
+}
+
+/// What the pointer is judged against: what the device sees. A monitor stop's rectangle; a window
+/// on a virtual monitor of its own (the Virtual Desktop, or one staged): that monitor, never the
+/// window's frame, which can reach past it (an app wider than its stage) onto a real monitor; any
+/// other window: its frame; the Desktop: its monitor.
+fn pointer_rect(
+    monitor: Option<(i32, i32, i32, i32)>,
+    window: Option<u64>,
+    frame: Option<(f64, f64, f64, f64)>,
+    virtual_rect: Option<(i32, i32, i32, i32)>,
+    desktop: Option<(f64, f64, f64, f64)>,
+) -> Option<(f64, f64, f64, f64)> {
+    match (monitor, window, virtual_rect) {
+        (Some(m), _, _) => Some(as_f64(m)),
+        (None, Some(_), Some(v)) => Some(as_f64(v)),
+        (None, Some(VIRTUAL_DESKTOP), None) => None,
+        (None, Some(_), None) => frame,
+        (None, None, _) => desktop,
+    }
+}
+
 /// Reads this machine's pointer while devices watch a stream: at the stream's rate while it
 /// moves, every 30 ms otherwise (Sill for Mac's rule), against the streamed window's frame or the
 /// Desktop's monitor.
@@ -1654,13 +1678,9 @@ async fn watch_pointer(server: Server, shell: crate::shell::Client, desktop: Opt
         let window = server.active_window();
         let monitor = window.and_then(display);
         let Some((p, frame)) = shell.pointer_over(if monitor.is_some() { 0 } else { window.unwrap_or(0) }).await else { continue };
-        let rect = match (monitor, window) {
-            (Some(m), _) => Some((m.rect.0 as f64, m.rect.1 as f64, m.rect.2 as f64, m.rect.3 as f64)),
-            // No window: its own monitor.
-            (None, Some(VIRTUAL_DESKTOP)) => VIRTUAL_RECT.lock().unwrap().map(|r| (r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64)),
-            (None, Some(_)) => frame,
-            (None, None) => DESKTOP_RECT.lock().unwrap().map(|r| (r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64)).or(desktop),
-        };
+        let virtual_rect = *VIRTUAL_RECT.lock().unwrap();
+        let desktop_rect = *DESKTOP_RECT.lock().unwrap();
+        let rect = pointer_rect(monitor.map(|m| m.rect), window, frame, virtual_rect, desktop_rect.map(as_f64).or(desktop));
         moving = server.pointer_sample(p, rect);
     }
 }
@@ -2132,6 +2152,19 @@ async fn perform(sink: &InputSink, action: &Action) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_staged_window_wider_than_its_monitor_is_judged_by_the_monitor() {
+        // Seatrial is at least 972 pt wide; its monitor (the iPad upright) is 744 at 0,134, left
+        // of DP-3, which starts at 744. The pointer at 900 is on DP-3, inside the window's frame.
+        let frame = Some((0.0, 134.0, 972.0, 1133.0));
+        let staged = Some((0, 134, 744, 1133));
+        assert_eq!(super::pointer_rect(None, Some(5), frame, staged, None), Some((0.0, 134.0, 744.0, 1133.0)));
+        assert_eq!(super::pointer_rect(None, Some(5), frame, None, None), frame, "a plain window: its frame");
+        assert_eq!(super::pointer_rect(None, Some(super::VIRTUAL_DESKTOP), None, None, None), None, "not placed yet");
+        let desk = Some((744.0, 0.0, 1920.0, 1080.0));
+        assert_eq!(super::pointer_rect(None, None, None, staged, desk), desk, "the Desktop: its monitor");
+    }
+
     #[test]
     fn a_look_at_the_layout_from_before_the_host_changed_it_is_left_out() {
         use std::time::{Duration, Instant};
