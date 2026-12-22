@@ -1270,7 +1270,7 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                 if let Some((task, cancel)) = carrying.take() {
                     cancel.store(true, Ordering::Relaxed);
                     for w in task.await.unwrap_or_default() {
-                        if virtual_desktop && !carried.iter().any(|c| c.0 == w.0) {
+                        if virtual_desktop && !carried.iter().any(|c| c.id == w.id) {
                             carried.push(w);
                         }
                     }
@@ -1459,9 +1459,33 @@ async fn remember_place(conn: &ashpd::zbus::Connection, path: Option<std::path::
     }
 }
 
-/// A window on the Virtual Desktop as it was: its frame relative to the monitor's size, whether it
-/// was maximized, and whether it was full screen.
-type Carried = (u64, (f64, f64), (i32, i32), bool, bool);
+/// A window on the Virtual Desktop as it was.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Carried {
+    id: u64,
+    /// Its corner's share of the monitor's way across and down.
+    at: (f64, f64),
+    size: (i32, i32),
+    maximized: bool,
+    full_screen: bool,
+    /// It filled the monitor's left (false) or right (true) half, as snapped there.
+    half: Option<bool>,
+}
+
+/// Which half of the monitor `r` the frame `f` fills, if it fills one (snapped there, say).
+fn half_of(f: (i32, i32, i32, i32), r: (i32, i32, i32, i32)) -> Option<bool> {
+    let near = |a: i32, b: i32| (a - b).abs() <= 2;
+    if !(near(f.1, r.1) && near(f.3, r.3) && near(f.2, r.2 / 2)) {
+        return None;
+    }
+    if near(f.0, r.0) {
+        Some(false)
+    } else if near(f.0 + f.2, r.0 + r.2) {
+        Some(true)
+    } else {
+        None
+    }
+}
 
 /// The windows whose middle is on the monitor `r` (x, y, width, height), minimized ones too (the
 /// show-desktop spread minimizes them; GNOME moves them with the rest as the monitor goes).
@@ -1474,14 +1498,19 @@ async fn windows_on(s: &crate::shell::Client, r: (i32, i32, i32, i32)) -> Vec<Ca
             continue;
         }
         let at = (((f.x - r.0) as f64 / r.2 as f64), ((f.y - r.1) as f64 / r.3 as f64));
-        out.push((id, at, (f.width, f.height), f.maximized, full_screen));
+        let half = half_of((f.x, f.y, f.width, f.height), r).filter(|_| !f.maximized && !full_screen);
+        out.push(Carried { id, at, size: (f.width, f.height), maximized: f.maximized, full_screen, half });
     }
     out
 }
 
 /// Where a window at `at` (its corner's share of the old monitor) and `size` goes on the monitor
-/// `to`: the same share of it, shrunk to fit and kept inside.
-fn carried_frame(at: (f64, f64), size: (i32, i32), to: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+/// `to`: the same share of it, shrunk to fit and kept inside; one that filled a half, that half.
+fn carried_frame(at: (f64, f64), size: (i32, i32), half: Option<bool>, to: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    if let Some(right) = half {
+        let w = to.2 / 2;
+        return (if right { to.0 + to.2 - w } else { to.0 }, to.1, w, to.3);
+    }
     let (w, h) = (size.0.min(to.2), size.1.min(to.3));
     let x = to.0 + ((at.0 * to.2 as f64).round() as i32).clamp(0, to.2 - w);
     let y = to.1 + ((at.1 * to.3 as f64).round() as i32).clamp(0, to.3 - h);
@@ -1491,7 +1520,7 @@ fn carried_frame(at: (f64, f64), size: (i32, i32), to: (i32, i32, i32, i32)) -> 
 /// The Virtual Desktop's windows onto its new monitor `to`, maximized again where they were. Those
 /// not moved when `cancel` comes (another turn) are given back.
 async fn carry_windows(s: &crate::shell::Client, windows: Vec<Carried>, to: (i32, i32, i32, i32), cancel: &std::sync::atomic::AtomicBool) -> Vec<Carried> {
-    for (i, (id, at, size, maximized, full_screen)) in windows.iter().enumerate() {
+    for (i, Carried { id, at, size, maximized, full_screen, half }) in windows.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return windows[i..].to_vec();
         }
@@ -1514,7 +1543,7 @@ async fn carry_windows(s: &crate::shell::Client, windows: Vec<Carried>, to: (i32
         // A maximized or full-screen one moves at its own size (what it goes back to when it is
         // unmaximized later), not the old monitor's that it filled.
         let own = if *maximized || *full_screen { (now.width, now.height) } else { *size };
-        let (x, y, w, h) = carried_frame(*at, own, to);
+        let (x, y, w, h) = carried_frame(*at, own, *half, to);
         if !s.move_resize(*id, x, y, w, h).await {
             continue;
         }
@@ -2348,11 +2377,16 @@ mod tests {
     #[test]
     fn the_virtual_desktops_windows_keep_their_place_when_it_turns() {
         // Landscape 1089×800 to portrait 800×1218 at 0,134: a window a quarter across, 900 wide.
-        assert_eq!(super::carried_frame((0.25, 0.1), (900, 600), (0, 134, 800, 1218)), (0, 256, 800, 600));
+        assert_eq!(super::carried_frame((0.25, 0.1), (900, 600), None, (0, 134, 800, 1218)), (0, 256, 800, 600));
         // A small one keeps its share of the way.
-        assert_eq!(super::carried_frame((0.5, 0.5), (200, 100), (0, 134, 800, 1218)), (400, 743, 200, 100));
+        assert_eq!(super::carried_frame((0.5, 0.5), (200, 100), None, (0, 134, 800, 1218)), (400, 743, 200, 100));
         // Near the far edge: kept inside.
-        assert_eq!(super::carried_frame((0.9, 0.9), (300, 300), (0, 134, 800, 1218)), (500, 1052, 300, 300));
+        assert_eq!(super::carried_frame((0.9, 0.9), (300, 300), None, (0, 134, 800, 1218)), (500, 1052, 300, 300));
+        // Snapped to the right half of 1089×800 at 0,134: the right half of the new one.
+        assert_eq!(super::half_of((545, 134, 544, 800), (0, 134, 1089, 800)), Some(true));
+        assert_eq!(super::half_of((0, 134, 544, 800), (0, 134, 1089, 800)), Some(false));
+        assert_eq!(super::half_of((100, 134, 544, 800), (0, 134, 1089, 800)), None, "half as wide, not snapped");
+        assert_eq!(super::carried_frame((0.5, 0.0), (544, 800), Some(true), (0, 134, 800, 1218)), (400, 134, 400, 1218));
     }
 
     #[test]
