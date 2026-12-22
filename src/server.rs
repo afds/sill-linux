@@ -280,7 +280,9 @@ struct State {
     /// GNOME's own screen-cast API is in use: the Virtual Desktop can be made.
     virtual_available: bool,
     /// The size the Virtual Desktop was last made (or asked) at.
-    virtual_made: Option<VirtualSize>,
+    desktop_made: Option<VirtualSize>,
+    /// The staged window's monitor as last asked for (Virtual Display).
+    stage_made: Option<VirtualSize>,
     /// The extension runs with GNOME's own API: a streamed window can be staged (Virtual Display).
     stage_available: bool,
     /// A window (Mutter's id) the capture side could not stage: it streams plain until picked anew.
@@ -342,7 +344,8 @@ impl Server {
                 stops: Vec::new(),
                 monitor_stops: Vec::new(),
                 virtual_available: false,
-                virtual_made: None,
+                desktop_made: None,
+                stage_made: None,
                 stage_available: false,
                 stage_failed: None,
                 stop: 0,
@@ -411,7 +414,7 @@ impl Server {
         };
         let virtual_desktop = st.virtual_available.then(|| {
             let shown = Self::virtual_shown(st);
-            let size = if shown { st.virtual_made } else { None }.unwrap_or_else(|| VirtualSize::of(st.viewport.as_ref(), st.settings.max_fps));
+            let size = if shown { st.desktop_made } else { None }.unwrap_or_else(|| VirtualSize::of(st.viewport.as_ref(), st.settings.max_fps));
             settings::VirtualDesktopState {
                 available: true,
                 shown,
@@ -466,6 +469,22 @@ impl Server {
                     eprintln!("Settings: could not save {}: {e}", path.display());
                 }
             self.reapply(&st);
+            // Another rate (Max FPS): the virtual monitor showing is made again at it.
+            if Self::virtual_shown(&st) {
+                let size = VirtualSize::of(st.viewport.as_ref(), st.settings.max_fps);
+                if st.desktop_made.is_some_and(|m| m != size) {
+                    st.desktop_made = Some(size);
+                    let _ = self.control.send(Control::Remake(Source::Window(VIRTUAL_DESKTOP)));
+                }
+            }
+            if was_staged && Self::staged(&st)
+                && let (Some(v), Some(m)) = (st.viewport.clone(), Self::active_mutter_id(&st)) {
+                let size = VirtualSize::window(&v, st.settings.max_fps);
+                if st.stage_made.is_some_and(|made| made != size) {
+                    st.stage_made = Some(size);
+                    let _ = self.control.send(Control::Remake(Source::Window(m)));
+                }
+            }
             // The streamed window moves onto its own monitor, or back.
             if Self::staged(&st) != was_staged
                 && let Some(m) = Self::active_mutter_id(&st) {
@@ -795,18 +814,18 @@ impl Server {
                         st.viewport = Some(v.clone());
                         // The Virtual Desktop follows the device: made again at its new size.
                         let size = VirtualSize::of(Some(&v), st.settings.max_fps);
-                        if Self::virtual_shown(&st) && st.virtual_made.is_some_and(|m| m != size) {
+                        if Self::virtual_shown(&st) && st.desktop_made.is_some_and(|m| m != size) {
                             println!("Virtual Desktop: {}×{} pt at {} Hz now, for client {id}.", size.width / 2, size.height / 2, size.hz);
-                            st.virtual_made = Some(size);
+                            st.desktop_made = Some(size);
                             let _ = self.control.send(Control::Remake(Source::Window(VIRTUAL_DESKTOP)));
                         }
                         // A staged window follows Aa and the device's turns the same way.
                         if Self::staged(&st)
                             && let Some(m) = Self::active_mutter_id(&st) {
                             let size = VirtualSize::window(&v, st.settings.max_fps);
-                            if !was_staged || st.virtual_made.is_some_and(|made| made != size) {
+                            if !was_staged || st.stage_made.is_some_and(|made| made != size) {
                                 println!("Virtual Display: {}×{} pt now, for client {id}.", size.width / 2, size.height / 2);
-                                st.virtual_made = Some(size);
+                                st.stage_made = Some(size);
                                 let _ = self.control.send(Control::Remake(Source::Window(m)));
                             }
                         }
@@ -1088,7 +1107,7 @@ impl Server {
     pub fn virtual_size(&self) -> VirtualSize {
         let mut st = self.state.lock().unwrap();
         let size = VirtualSize::of(st.viewport.as_ref(), st.settings.max_fps);
-        st.virtual_made = Some(size);
+        st.desktop_made = Some(size);
         size
     }
 
@@ -1125,7 +1144,7 @@ impl Server {
             return None;
         }
         let size = VirtualSize::window(st.viewport.as_ref()?, st.settings.max_fps);
-        st.virtual_made = Some(size);
+        st.stage_made = Some(size);
         Some(size)
     }
 
@@ -1920,6 +1939,12 @@ mod tests {
         assert_eq!(next().unwrap(), Control::Remake(Source::Window(VIRTUAL_DESKTOP)));
         s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":744,"height":1133,"fps":120}"#)).unwrap();
         assert_eq!(next(), None);
+        // Max FPS 60: made again at the new rate, and the settings say so.
+        s.write_all(&protocol::message(kind::CHANGE_SETTINGS, 0.0, false, br#"{"token":3,"maxFPS":60}"#)).unwrap();
+        assert_eq!(next().unwrap(), Control::Remake(Source::Window(VIRTUAL_DESKTOP)));
+        assert_eq!(server.virtual_size().hz, 60);
+        let mut hz = settings(&mut s);
+        while hz["virtualDesktopState"]["hz"] != 60 { hz = settings(&mut s); }
         // Turned off while it shows: back to the main monitor.
         s.write_all(&protocol::message(kind::CHANGE_SETTINGS, 0.0, false, br#"{"token":2,"virtualDesktop":false}"#)).unwrap();
         assert_eq!(next().unwrap(), Control::Start(Source::Desktop));
