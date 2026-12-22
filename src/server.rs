@@ -1130,13 +1130,17 @@ impl Server {
     }
 
     /// The capture side could not stage this window: it is recorded again as a plain window.
-    pub fn stage_failed(&self, mutter_id: u64) {
+    /// `remake`: it streams from a virtual monitor (recorded again as itself); false when it was
+    /// refused before (a full-screen window), recorded as itself already.
+    pub fn stage_failed(&self, mutter_id: u64, remake: bool) {
         let mut st = self.state.lock().unwrap();
         if Self::active_mutter_id(&st) != Some(mutter_id) {
             return; // picked away from meanwhile
         }
         st.stage_failed = Some(mutter_id);
-        let _ = self.control.send(Control::Remake(Source::Window(mutter_id)));
+        if remake {
+            let _ = self.control.send(Control::Remake(Source::Window(mutter_id)));
+        }
         if let Some(fit) = Self::fit_control(&st) {
             let _ = self.control.send(fit);
         }
@@ -1983,8 +1987,12 @@ mod tests {
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
         s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":1133,"height":744,"scale":1.0}"#)).unwrap();
         assert_eq!(next_control(&crx, Duration::from_millis(300)), None);
+        // Refused before recording (full screen): plain already, so no Remake; Aa fits it.
+        server.stage_failed(77, false);
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Fit(77, 1133, 744)));
+        server.state.lock().unwrap().stage_failed = None;
         // Staging failed: recorded again as a plain window, until it is picked anew.
-        server.stage_failed(77);
+        server.stage_failed(77, true);
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
         assert_eq!(server.stage_size(77), None);
         pick(&mut s, br#"{"desktop":{}}"#);
@@ -2027,7 +2035,7 @@ mod tests {
         server.state.lock().unwrap().mutter_ids.insert(2, 88);
         s.write_all(&protocol::message(kind::SELECT_SOURCE, 0.0, false, br#"{"window":{"_0":2}}"#)).unwrap();
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(88))));
-        server.stage_failed(77);
+        server.stage_failed(77, true);
         assert_eq!(next_control(&crx, Duration::from_millis(300)), None, "window 77 no longer streams");
         assert!(server.stage_size(88).is_some(), "88 is still staged");
     }

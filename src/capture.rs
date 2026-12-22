@@ -1094,7 +1094,7 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
             Err(None) => {}
             Err(Some(why)) => {
                 println!("Virtual Display: window {id} streams as it is ({why}).");
-                server.stage_failed(id);
+                server.stage_failed(id, true);
             }
         }
     };
@@ -1218,6 +1218,12 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                 // can go (Mutter would move it, which restoring takes for the person's move).
                 let stage = match (source, &shell, &monitor) {
                     (Source::Window(id), Some(s), None) if !virtual_desktop => match server.stage_size(id) {
+                        // Full screen: streamed as itself, with no virtual monitor made first.
+                        Some(_) if s.frame_state(id).await.is_some_and(|(_, full)| full) => {
+                            println!("Virtual Display: window {id} streams as it is (it is full screen).");
+                            server.stage_failed(id, false);
+                            None
+                        }
                         Some(m) => s.frame_state(id).await.map(|f| (id, m, f)),
                         None => None,
                     },
