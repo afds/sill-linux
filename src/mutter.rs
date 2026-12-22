@@ -171,8 +171,10 @@ pub fn default_place(real: &[Monitor]) -> Option<Place> {
 
 /// Puts the virtual monitor `connector` at `scale` and at `place` (else right of the real ones),
 /// the real monitors kept where they are relative to each other, for this session only (Mutter's
-/// temporary method: nothing saved to monitors.xml). Where it is now (x, y, width, height).
-pub async fn place_virtual(conn: &zbus::Connection, connector: &str, scale: f64, place: Option<&Place>) -> Result<(i32, i32, i32, i32)> {
+/// temporary method: nothing saved to monitors.xml). Where it is now (x, y, width, height) and
+/// the scale it got: 1 when Mutter does not offer `scale` for its size (under 800×480 points of
+/// area) or the layout is physical (every monitor's scale the same there).
+pub async fn place_virtual(conn: &zbus::Connection, connector: &str, scale: f64, place: Option<&Place>) -> Result<((i32, i32, i32, i32), f64)> {
     const DC: &str = "org.gnome.Mutter.DisplayConfig";
     let reply = conn.call_method(Some(DC), "/org/gnome/Mutter/DisplayConfig", Some(DC), "GetCurrentState", &()).await?;
     let (serial, monitors, logical, props): (u32, Vec<MonitorInfo>, Vec<Logical>, HashMap<String, OwnedValue>) = reply.body().deserialize()?;
@@ -183,6 +185,12 @@ pub async fn place_virtual(conn: &zbus::Connection, connector: &str, scale: f64,
     };
     let real: Vec<Monitor> = monitors_of(&monitors, &logical, layout_logical).into_iter().filter(|m| !m.connector.starts_with("Meta-")).collect();
     let mode = current_mode(connector).ok_or_else(|| anyhow!("{connector} has no current mode"))?;
+    let offered = mode.5.iter().any(|s| (s - scale).abs() < 1e-3);
+    let scale = match logical.iter().find(|l| !l.5.iter().any(|spec| spec.0 == connector)) {
+        Some(other) if !layout_logical => other.2,
+        _ if offered => scale,
+        _ => 1.0,
+    };
     let size = if layout_logical { ((mode.1 as f64 / scale).round() as i32, (mode.2 as f64 / scale).round() as i32) } else { (mode.1, mode.2) };
     let at = place
         .and_then(|p| spot(p, size, &real))
@@ -208,7 +216,7 @@ pub async fn place_virtual(conn: &zbus::Connection, connector: &str, scale: f64,
     conn.call_method(Some(DC), "/org/gnome/Mutter/DisplayConfig", Some(DC), "ApplyMonitorsConfig", &(serial, 1u32, config, HashMap::<String, Value>::new()))
         .await
         .context("DisplayConfig.ApplyMonitorsConfig")?;
-    Ok((at.0 - min_x, at.1 - min_y, size.0, size.1))
+    Ok(((at.0 - min_x, at.1 - min_y, size.0, size.1), scale))
 }
 
 /// The Desktop's stops, in the button's order (Sill's `DesktopDisplays.candidates`): left to
@@ -266,6 +274,8 @@ pub struct Stream {
     pub path: OwnedObjectPath,
     pub node: u32,
     pub size: Option<(i32, i32)>,
+    /// A virtual monitor's size in pixels, as asked (its frames have it).
+    pub pixels: Option<(i32, i32)>,
     /// A virtual monitor's: Mutter takes absolute positions on it in its points (a monitor's in its
     /// pixels), as `meta_screen_cast_virtual_stream_transform_position` adds no scale.
     pub in_points: bool,
@@ -340,7 +350,7 @@ impl Session {
         let stream = zbus::Proxy::new(&self.conn, SC, path.clone(), SC_STREAM).await?;
         let params: HashMap<String, OwnedValue> = stream.get_property("Parameters").await.unwrap_or_default();
         let size = params.get("size").and_then(|v| <(i32, i32)>::try_from(v.clone()).ok());
-        Ok(Stream { path, node, size, in_points })
+        Ok(Stream { path, node, size, pixels: None, in_points })
     }
 
     /// Stops one recorded stream (a window that is no longer streamed).

@@ -1228,6 +1228,7 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                         if let Some(m) = mode {
                             // Its points: input and Standard go by them.
                             stream.size = Some((m.width / 2, m.height / 2));
+                            stream.pixels = Some((m.width, m.height));
                             if virtual_desktop {
                                 tokio::spawn(scale_virtual(conn.clone(), m, server.virtual_place_path()));
                             }
@@ -1275,21 +1276,24 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
     }
 }
 
-/// Mutter makes a virtual monitor (Meta-0…) once the pipeline takes its stream, at scale 1: it is
-/// set to 2, so its points are the device's. Found by its size at scale 1 (Mutter reuses the name
-/// of the one it replaces, which is at 2 and another size). Its origin; None after 5 s.
-/// The virtual monitor last made, as it was placed: the Virtual Desktop's pointer is judged against it.
+/// The virtual monitor last made, as it was placed (logical x, y, width, height): the Virtual
+/// Desktop's pointer is judged against it, and input on it scaled to its points.
 static VIRTUAL_RECT: std::sync::Mutex<Option<(i32, i32, i32, i32)>> = std::sync::Mutex::new(None);
 
-async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize, place_path: Option<std::path::PathBuf>) -> Option<(i32, i32)> {
+/// Mutter makes a virtual monitor (Meta-0…) once the pipeline takes its stream, at scale 1: it is
+/// set to 2, so its points are the device's. Found by its size at scale 1 (Mutter reuses the name
+/// of the one it replaces, which is at 2 and another size). Where it is (logical x, y, width,
+/// height); None after 5 s.
+async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize, place_path: Option<std::path::PathBuf>) -> Option<(i32, i32, i32, i32)> {
     let place = place_path.and_then(|p| std::fs::read(p).ok()).and_then(|d| serde_json::from_slice::<crate::mutter::Place>(&d).ok());
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let monitors = crate::mutter::monitors(&conn).await.unwrap_or_default();
         let Some(new) = monitors.into_iter().find(|x| x.connector.starts_with("Meta-") && (x.rect.2, x.rect.3) == (m.width, m.height)) else { continue };
         let rect = match crate::mutter::place_virtual(&conn, &new.connector, 2.0, place.as_ref()).await {
-            Ok(r) => {
-                println!("Virtual monitor: {}, {}×{} pt at {} Hz, at {},{}.", new.connector, m.width / 2, m.height / 2, m.hz, r.0, r.1);
+            Ok((r, scale)) => {
+                println!("Virtual monitor: {}, {}×{} pt at {} Hz, at {},{}{}.", new.connector, r.2, r.3, m.hz, r.0, r.1,
+                    if scale == 2.0 { String::new() } else { format!(", at scale {scale} (2 is not offered for its size)") });
                 r
             }
             Err(e) => {
@@ -1298,7 +1302,7 @@ async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize, place_path
             }
         };
         *VIRTUAL_RECT.lock().unwrap() = Some(rect);
-        return Some((rect.0, rect.1));
+        return Some(rect);
     }
     println!("Virtual monitor: it did not appear within 5 s.");
     None
@@ -1350,8 +1354,8 @@ async fn stage_window(
     if fullscreen {
         return Err("it is full screen");
     }
-    let (x, y) = scale_virtual(conn.clone(), m, place_path).await.ok_or("its monitor did not appear within 5 s")?;
-    let (w, h) = (m.width / 2, m.height / 2);
+    // Its points as it got them (at scale 1 when 2 was refused, its pixels).
+    let (x, y, w, h) = scale_virtual(conn.clone(), m, place_path).await.ok_or("its monitor did not appear within 5 s")?;
     // Each step once the one before has landed: an unmaximize lands after a move made at once, and
     // GNOME holds a size to the monitor the window is on, so it moves there first, then is sized.
     let rect = |r: crate::restore::Rect| crate::shell::Frame { x: r.0, y: r.1, width: r.2, height: r.3, maximized: false };
@@ -1957,9 +1961,12 @@ async fn run_input(
 
 /// Positions are worked out in the captured picture's pixels; a virtual monitor's stream takes
 /// them in its points (its size), so they are scaled down to them.
-fn points_per_pixel(stream: &crate::mutter::Stream, captured: Option<(f64, f64)>) -> f64 {
-    match (stream.in_points, stream.size, captured) {
-        (true, Some((w, _)), Some((cw, _))) if cw > 0.0 => w as f64 / cw,
+/// `placed`: the virtual monitor's logical rectangle once it is placed (before, Mutter has it at
+/// scale 1: its points are its pixels).
+fn points_per_pixel(stream: &crate::mutter::Stream, captured: Option<(f64, f64)>, placed: Option<(i32, i32, i32, i32)>) -> f64 {
+    let pixels = captured.filter(|c| c.0 > 0.0).map(|c| c.0);
+    match (stream.in_points, placed, pixels) {
+        (true, Some(r), Some(w)) if w > 0.0 => r.2 as f64 / w,
         _ => 1.0,
     }
 }
@@ -1987,7 +1994,7 @@ async fn perform(sink: &InputSink, action: &Action) -> Result<()> {
             match *action {
                 Action::Motion { x, y } => {
                     let (ox, oy) = input_region().map(|r| (r.0, r.1)).unwrap_or((0.0, 0.0));
-                    let k = points_per_pixel(&stream, captured_size());
+                    let k = points_per_pixel(&stream, captured_size(), *VIRTUAL_RECT.lock().unwrap());
                     session.motion_absolute(&stream, (x + ox) * k, (y + oy) * k).await
                 }
                 Action::RelMotion { dx, dy } => session.motion_relative(dx, dy).await,
@@ -2009,10 +2016,13 @@ mod tests {
             path: ashpd::zbus::zvariant::OwnedObjectPath::try_from("/s").unwrap(),
             node: 1,
             size: Some((1089, 800)),
+            pixels: Some((2178, 1600)),
             in_points,
         };
-        assert_eq!(super::points_per_pixel(&stream(true), Some((2178.0, 1600.0))), 0.5);
-        assert_eq!(super::points_per_pixel(&stream(false), Some((3840.0, 2160.0))), 1.0, "a monitor's are its pixels");
-        assert_eq!(super::points_per_pixel(&stream(true), None), 1.0, "no frame yet");
+        let placed = Some((0, 0, 1089, 800));
+        assert_eq!(super::points_per_pixel(&stream(true), Some((2178.0, 1600.0)), placed), 0.5);
+        assert_eq!(super::points_per_pixel(&stream(false), Some((3840.0, 2160.0)), None), 1.0, "a monitor's are its pixels");
+        assert_eq!(super::points_per_pixel(&stream(true), Some((2178.0, 1600.0)), Some((0, 0, 2178, 1600))), 1.0, "scale 2 refused: at 1");
+        assert_eq!(super::points_per_pixel(&stream(true), Some((2178.0, 1600.0)), None), 1.0, "not placed yet: Mutter's scale 1");
     }
 }

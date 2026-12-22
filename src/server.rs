@@ -155,12 +155,16 @@ impl VirtualSize {
     }
 
     /// A staged window's monitor (Virtual Display): the window's Aa size, the panel over the Aa
-    /// scale (Off: 1), each side 200 to 4096 points, at 2×; the rate as `of`.
+    /// scale (Off: 1), each side 200 to 4096 points, grown (its shape kept) to the 800×480 points
+    /// of area Mutter needs to offer scale 2, at 2×; the rate as `of`.
     pub fn window(viewport: &Viewport, max_fps: i64) -> VirtualSize {
+        const MIN_AREA: f64 = 800.0 * 480.0;
         let k = viewport.scale.filter(|s| *s > 0.0).unwrap_or(1.0);
-        let side = |x: f64| (x / k).round().clamp(200.0, 4096.0) as i32;
+        let (w, h) = ((viewport.width / k).round().clamp(200.0, 4096.0), (viewport.height / k).round().clamp(200.0, 4096.0));
+        let grow = (MIN_AREA / (w * h)).sqrt().max(1.0);
+        let side = |x: f64| if grow > 1.0 { (x * grow).ceil().min(4096.0) as i32 } else { x as i32 };
         let hz = Self::of(Some(viewport), max_fps).hz;
-        VirtualSize { width: side(viewport.width) * 2, height: side(viewport.height) * 2, hz }
+        VirtualSize { width: side(w) * 2, height: side(h) * 2, hz }
     }
 }
 
@@ -1923,6 +1927,9 @@ mod tests {
         assert_eq!(pts(&v(1133.0, 744.0, Some(0.75))), (1511, 992, 120));
         assert_eq!(pts(&v(1133.0, 744.0, None)), (1133, 744, 120), "Aa Off: 1:1");
         assert_eq!(pts(&v(100.0, 5000.0, Some(1.0))), (200, 4096, 120));
+        // Mutter offers scale 2 only from 800×480 points of area: grown to it, its shape kept.
+        assert_eq!(pts(&v(1133.0, 744.0, Some(1.5))), (765, 503, 120));
+        assert_eq!(pts(&v(200.0, 200.0, Some(1.0))), (620, 620, 120));
         let s = VirtualSize::window(&v(1133.0, 744.0, None), 120);
         assert_eq!((s.width, s.height), (2266, 1488));
     }
