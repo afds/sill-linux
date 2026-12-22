@@ -1459,9 +1459,9 @@ async fn remember_place(conn: &ashpd::zbus::Connection, path: Option<std::path::
     }
 }
 
-/// A window on the Virtual Desktop as it was: its frame relative to the monitor's size, and
-/// whether it was maximized.
-type Carried = (u64, (f64, f64), (i32, i32), bool);
+/// A window on the Virtual Desktop as it was: its frame relative to the monitor's size, whether it
+/// was maximized, and whether it was full screen.
+type Carried = (u64, (f64, f64), (i32, i32), bool, bool);
 
 /// The windows whose middle is on the monitor `r` (x, y, width, height), minimized ones too (the
 /// show-desktop spread minimizes them; GNOME moves them with the rest as the monitor goes).
@@ -1470,11 +1470,11 @@ async fn windows_on(s: &crate::shell::Client, r: (i32, i32, i32, i32)) -> Vec<Ca
     for id in s.ids_with_minimized().await {
         let Some((f, full_screen)) = s.frame_state(id).await else { continue };
         let (cx, cy) = (f.x + f.width / 2, f.y + f.height / 2);
-        if full_screen || !(r.0..r.0 + r.2).contains(&cx) || !(r.1..r.1 + r.3).contains(&cy) {
+        if !(r.0..r.0 + r.2).contains(&cx) || !(r.1..r.1 + r.3).contains(&cy) {
             continue;
         }
         let at = (((f.x - r.0) as f64 / r.2 as f64), ((f.y - r.1) as f64 / r.3 as f64));
-        out.push((id, at, (f.width, f.height), f.maximized));
+        out.push((id, at, (f.width, f.height), f.maximized, full_screen));
     }
     out
 }
@@ -1491,22 +1491,31 @@ fn carried_frame(at: (f64, f64), size: (i32, i32), to: (i32, i32, i32, i32)) -> 
 /// The Virtual Desktop's windows onto its new monitor `to`, maximized again where they were. Those
 /// not moved when `cancel` comes (another turn) are given back.
 async fn carry_windows(s: &crate::shell::Client, windows: Vec<Carried>, to: (i32, i32, i32, i32), cancel: &std::sync::atomic::AtomicBool) -> Vec<Carried> {
-    for (i, (id, at, size, maximized)) in windows.iter().enumerate() {
+    for (i, (id, at, size, maximized, full_screen)) in windows.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return windows[i..].to_vec();
         }
         let (x, y, w, h) = carried_frame(*at, *size, to);
-        // GNOME moves a maximized window only once it is not (staging found the same): each step
-        // once the one before has landed.
-        let Some((mut now, _)) = s.frame_state(*id).await else { continue };
+        // GNOME moves a maximized or full-screen window only once it is not (staging found the
+        // same): each step once the one before has landed.
+        let Some((mut now, full_now)) = s.frame_state(*id).await else { continue };
+        if full_now {
+            s.command("ToggleFullscreen", *id).await;
+            let r = settled_frame(s, *id, now).await;
+            now = crate::shell::Frame { x: r.0, y: r.1, width: r.2, height: r.3, maximized: now.maximized };
+        }
         if now.maximized {
             s.set_maximized(*id, false).await;
             let r = settled_frame(s, *id, now).await;
             now = crate::shell::Frame { x: r.0, y: r.1, width: r.2, height: r.3, maximized: false };
         }
-        if s.move_resize(*id, x, y, w, h).await && *maximized {
+        if s.move_resize(*id, x, y, w, h).await && (*maximized || *full_screen) {
             settled_frame(s, *id, now).await;
-            s.set_maximized(*id, true).await;
+            if *full_screen {
+                s.command("ToggleFullscreen", *id).await;
+            } else {
+                s.set_maximized(*id, true).await;
+            }
         }
     }
     if !windows.is_empty() {

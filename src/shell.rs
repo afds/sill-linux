@@ -8,6 +8,9 @@ use ashpd::zbus;
 const NAME: &str = "org.sill_linux.Shell";
 const PATH: &str = "/org/sill_linux/Shell";
 
+/// ListWindows' row: id, title, app name, app id, width, height, minimized, listable.
+type WindowRow = (u64, String, String, String, i32, i32, bool, bool);
+
 /// One window, as the extension lists it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShellWindow {
@@ -134,7 +137,7 @@ impl Client {
     /// windows on screen).
     pub async fn list(&self) -> Result<Vec<ShellWindow>> {
         let reply = self.proxy.call_method("ListWindows", &()).await.context("ListWindows")?;
-        let rows: Vec<(u64, String, String, String, i32, i32, bool, bool)> = reply.body().deserialize()?;
+        let rows: Vec<WindowRow> = reply.body().deserialize()?;
         Ok(rows
             .into_iter()
             .filter(|r| r.7 && !r.6)
@@ -145,7 +148,7 @@ impl Client {
     /// Every listable window's id, minimized ones too (they still have a place on a monitor).
     pub async fn ids_with_minimized(&self) -> Vec<u64> {
         let Ok(reply) = self.proxy.call_method("ListWindows", &()).await else { return Vec::new() };
-        let rows: Vec<(u64, String, String, String, i32, i32, bool, bool)> = reply.body().deserialize().unwrap_or_default();
+        let rows: Vec<WindowRow> = reply.body().deserialize().unwrap_or_default();
         rows.into_iter().filter(|r| r.7).map(|r| r.0).collect()
     }
 
