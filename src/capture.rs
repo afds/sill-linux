@@ -111,6 +111,7 @@ pub fn run(server: &Server, control: Receiver<Control>, input: Option<CommandKey
     let mut streaming = false;
     let mut source = Source::Desktop;
     let mut announced = None;
+    let mut failed_starts = 0;
     // GNOME's session is opened only while a device streams.
     if let Some(rec) = recorder.as_ref() {
         match idle(server, &control, rec, &mut apply)? {
@@ -126,8 +127,16 @@ pub fn run(server: &Server, control: Receiver<Control>, input: Option<CommandKey
         // Standard is the monitor's logical size; a window streams at its own size.
         let logical = if source == Source::Desktop || is_display(source) || cast.mode.is_some() { cast.size } else { None };
         let shape = TailShape { gl, dmabuf, formats, encoder: encoder_desc.clone(), logical, crop: None };
-        let switch_to = match run_pipeline(server, &control, &cast, &shape, &mut apply, &mut streaming, source, recorder.as_ref())? {
+        let outcome = run_pipeline(server, &control, &cast, &shape, &mut apply, &mut streaming, source, recorder.as_ref())?;
+        failed_starts = if matches!(outcome, Outcome::StartFailed(_)) { failed_starts + 1 } else { 0 };
+        let switch_to = match outcome {
             Outcome::Ended => break,
+            Outcome::StartFailed(why) if failed_starts >= 3 => bail!("starting the pipeline: {why}"),
+            Outcome::StartFailed(why) => {
+                println!("The stream would not start ({why}); a fresh one of the Desktop.");
+                server.showing_desktop();
+                Source::Desktop
+            }
             Outcome::NoDmaBuf(why) if dmabuf && source == Source::Desktop => {
                 println!("DMA-BUF did not work here ({why}); using shared memory.");
                 dmabuf = false;
@@ -200,6 +209,8 @@ enum Outcome {
     SourceEnded(String),
     /// The pipeline failed before its first frame (with DMA-BUF: try shared memory).
     NoDmaBuf(String),
+    /// GNOME's stream would not start (it went meanwhile, say).
+    StartFailed(String),
     /// Nothing has streamed for `IDLE_GRACE`: GNOME's session closes.
     Idle,
     /// GNOME's session was closed here (its sharing indicator's stop): the devices are told.
@@ -381,7 +392,14 @@ fn run_pipeline(
     // The system clock, not the one pipewiresrc offers: PipeWire's stops while the compositor sends
     // nothing (a still screen), and pipewiresrc's keep-alive resend waits on the pipeline clock.
     pipeline.use_clock(Some(&gst::SystemClock::obtain()));
-    pipeline.set_state(gst::State::Playing).context("starting the pipeline")?;
+    if let Err(e) = pipeline.set_state(gst::State::Playing) {
+        let _ = pipeline.set_state(gst::State::Null);
+        // GNOME's stream can go while it starts (a virtual monitor removed meanwhile): a fresh one.
+        if recorder.is_some() {
+            return Ok(Outcome::StartFailed(e.to_string()));
+        }
+        return Err(anyhow::Error::new(e).context("starting the pipeline"));
+    }
     let bus = pipeline.bus().ok_or_else(|| anyhow!("no bus"))?;
     let mut last_keyframe = Instant::now() - KEYFRAME_SPACING;
     let mut keyframe_pending = *streaming;

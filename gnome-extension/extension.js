@@ -148,8 +148,9 @@ function allTextured(actor) {
     return actor.get_children().every(allTextured);
 }
 
+// Desktop Icons (ding) draws the desktop in a window per monitor, marked customJS_ding: not one to stream.
 function listed(w) {
-    return w.get_window_type() === Meta.WindowType.NORMAL && !w.is_skip_taskbar();
+    return w.get_window_type() === Meta.WindowType.NORMAL && !w.is_skip_taskbar() && !w.customJS_ding;
 }
 
 function windows() {
