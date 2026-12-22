@@ -1132,7 +1132,10 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
             RecReq::Close => {
                 restore(&shell, &mut fitted, None).await;
                 let old = shown.lock().unwrap().take();
-                if let Some((session, _)) = old {
+                if let Some((session, stream)) = old {
+                    if stream.in_points {
+                        remember_place(&conn, server.virtual_place_path()).await;
+                    }
                     session.stop().await;
                 }
             }
@@ -1177,6 +1180,11 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                     s.command("Activate", id).await;
                     *FRAME_INSETS.lock().unwrap() = s.geometry(id).await.map(|i| (id, i));
                 }
+                // While only the old virtual monitor is there.
+                let was_virtual = shown.lock().unwrap().as_ref().is_some_and(|(_, st)| st.in_points);
+                if was_virtual {
+                    remember_place(&conn, server.virtual_place_path()).await;
+                }
                 let recorded = async {
                     let session = crate::mutter::Session::new(conn.clone()).await?;
                     let stream = match (source, &monitor) {
@@ -1203,7 +1211,7 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                             // Its points: input and Standard go by them.
                             stream.size = Some((m.width / 2, m.height / 2));
                             if virtual_desktop {
-                                tokio::spawn(scale_virtual(conn.clone(), m));
+                                tokio::spawn(scale_virtual(conn.clone(), m, server.virtual_place_path()));
                             }
                         }
                         // Too late (`record` gave up): kept, it would hold GNOME's indicator up.
@@ -1216,7 +1224,7 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                             session.stop().await;
                         }
                         if let (Some((id, m, before)), Some(s)) = (stage, &shell) {
-                            match stage_window(&conn, s, id, m, before, &mut fitted).await {
+                            match stage_window(&conn, s, id, m, before, &mut fitted, server.virtual_place_path()).await {
                                 Ok(()) => staged = Some(id),
                                 Err(why) => {
                                     println!("Virtual Display: window {id} streams as it is ({why}).");
@@ -1252,19 +1260,37 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
 /// Mutter makes a virtual monitor (Meta-0…) once the pipeline takes its stream, at scale 1: it is
 /// set to 2, so its points are the device's. Found by its size at scale 1 (Mutter reuses the name
 /// of the one it replaces, which is at 2 and another size). Its origin; None after 5 s.
-async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize) -> Option<(i32, i32)> {
+async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize, place_path: Option<std::path::PathBuf>) -> Option<(i32, i32)> {
+    let place = place_path.and_then(|p| std::fs::read(p).ok()).and_then(|d| serde_json::from_slice::<crate::mutter::Place>(&d).ok());
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let monitors = crate::mutter::monitors(&conn).await.unwrap_or_default();
         let Some(new) = monitors.into_iter().find(|x| x.connector.starts_with("Meta-") && (x.rect.2, x.rect.3) == (m.width, m.height)) else { continue };
-        match crate::mutter::set_scale(&conn, &new.connector, 2.0).await {
-            Ok(()) => println!("Virtual monitor: {}, {}×{} pt at {} Hz.", new.connector, m.width / 2, m.height / 2, m.hz),
-            Err(e) => println!("Virtual monitor: {} stays at scale 1 ({e:#}).", new.connector),
-        }
-        return Some((new.rect.0, new.rect.1));
+        return match crate::mutter::place_virtual(&conn, &new.connector, 2.0, place.as_ref()).await {
+            Ok(at) => {
+                println!("Virtual monitor: {}, {}×{} pt at {} Hz, at {},{}.", new.connector, m.width / 2, m.height / 2, m.hz, at.0, at.1);
+                Some(at)
+            }
+            Err(e) => {
+                println!("Virtual monitor: {} stays at scale 1 where Mutter put it ({e:#}).", new.connector);
+                Some((new.rect.0, new.rect.1))
+            }
+        };
     }
     println!("Virtual monitor: it did not appear within 5 s.");
     None
+}
+
+/// Keeps where the virtual monitor is now (the user may have moved it in Settings → Displays), so
+/// the next one is put there; before its session stops.
+async fn remember_place(conn: &ashpd::zbus::Connection, path: Option<std::path::PathBuf>) {
+    let Some(path) = path else { return };
+    let monitors = crate::mutter::monitors(conn).await.unwrap_or_default();
+    let (virt, real): (Vec<_>, Vec<_>) = monitors.into_iter().partition(|m| m.connector.starts_with("Meta-"));
+    let Some(place) = virt.first().and_then(|v| crate::mutter::place_of(v.rect, &real)) else { return };
+    if let Err(e) = crate::identity::write_private(&path, &serde_json::to_vec(&place).unwrap_or_default()) {
+        eprintln!("Virtual monitor: could not save its place in {}: {e}", path.display());
+    }
 }
 
 /// A window's frame once the app (it may keep a minimum size) and GNOME (it may move it to keep it
@@ -1293,12 +1319,13 @@ async fn stage_window(
     m: VirtualSize,
     before: (crate::shell::Frame, bool),
     fitted: &mut HashMap<u64, crate::restore::Record>,
+    place_path: Option<std::path::PathBuf>,
 ) -> std::result::Result<(), &'static str> {
     let (before, fullscreen) = before;
     if fullscreen {
         return Err("it is full screen");
     }
-    let (x, y) = scale_virtual(conn.clone(), m).await.ok_or("its monitor did not appear within 5 s")?;
+    let (x, y) = scale_virtual(conn.clone(), m, place_path).await.ok_or("its monitor did not appear within 5 s")?;
     let (w, h) = (m.width / 2, m.height / 2);
     // Each step once the one before has landed: an unmaximize lands after a move made at once, and
     // GNOME holds a size to the monitor the window is on, so it moves there first, then is sized.

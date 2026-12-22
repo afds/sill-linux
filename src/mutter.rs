@@ -71,9 +71,6 @@ pub struct Monitor {
 
 /// Every monitor in use, in the layout's order.
 pub async fn monitors(conn: &zbus::Connection) -> Result<Vec<Monitor>> {
-    type Mode = (String, i32, i32, f64, f64, Vec<f64>, HashMap<String, OwnedValue>);
-    type MonitorInfo = ((String, String, String, String), Vec<Mode>, HashMap<String, OwnedValue>);
-    type Logical = (i32, i32, f64, u32, bool, Vec<(String, String, String, String)>, HashMap<String, OwnedValue>);
     let reply = conn
         .call_method(Some("org.gnome.Mutter.DisplayConfig"), "/org/gnome/Mutter/DisplayConfig", Some("org.gnome.Mutter.DisplayConfig"), "GetCurrentState", &())
         .await
@@ -82,8 +79,17 @@ pub async fn monitors(conn: &zbus::Connection) -> Result<Vec<Monitor>> {
         reply.body().deserialize().context("reading the monitor layout")?;
     // 1: logical (sizes are the mode over the scale), 2: physical.
     let layout_logical = props.get("layout-mode").and_then(|v| u32::try_from(v.clone()).ok()).unwrap_or(1) == 1;
+    Ok(monitors_of(&monitors, &logical, layout_logical))
+}
+
+// DisplayConfig.GetCurrentState's parts.
+type Mode = (String, i32, i32, f64, f64, Vec<f64>, HashMap<String, OwnedValue>);
+type MonitorInfo = ((String, String, String, String), Vec<Mode>, HashMap<String, OwnedValue>);
+type Logical = (i32, i32, f64, u32, bool, Vec<(String, String, String, String)>, HashMap<String, OwnedValue>);
+
+fn monitors_of(monitors: &[MonitorInfo], logical: &[Logical], layout_logical: bool) -> Vec<Monitor> {
     let mut out = Vec::new();
-    for l in &logical {
+    for l in logical {
         for spec in &l.5 {
             let Some(m) = monitors.iter().find(|m| m.0 .0 == spec.0) else { continue };
             let current = m.1.iter().find(|mode| mode.6.get("is-current").and_then(|v| bool::try_from(v.clone()).ok()).unwrap_or(false));
@@ -100,39 +106,109 @@ pub async fn monitors(conn: &zbus::Connection) -> Result<Vec<Monitor>> {
             out.push(Monitor { connector: spec.0.clone(), name, rect: (l.0, l.1, w.round() as i32, h.round() as i32) });
         }
     }
-    Ok(out)
+    out
 }
 
-/// Sets one monitor's scale, every other monitor kept as it is, for this session only (Mutter's
-/// temporary method: nothing saved to monitors.xml). For the virtual monitor, made at scale 1.
-// shortcut: positions are kept, so a monitor right of or below this one would no longer touch it;
-// Mutter places the virtual monitor last (rightmost), where that cannot happen.
-pub async fn set_scale(conn: &zbus::Connection, connector: &str, scale: f64) -> Result<()> {
-    type Mode = (String, i32, i32, f64, f64, Vec<f64>, HashMap<String, OwnedValue>);
-    type MonitorInfo = ((String, String, String, String), Vec<Mode>, HashMap<String, OwnedValue>);
-    type Logical = (i32, i32, f64, u32, bool, Vec<(String, String, String, String)>, HashMap<String, OwnedValue>);
+/// Where the virtual monitor sits: on one side of a real monitor, `along` that side from its
+/// corner. Mutter gives the virtual monitor a new serial each time, so GNOME never remembers where
+/// it was put; this host does, and puts it back there at whatever size it now has.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Place {
+    pub anchor: String,
+    pub side: Side,
+    pub along: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Side {
+    Left,
+    Right,
+    Above,
+    Below,
+}
+
+/// Where `v` (a rect) touches one of `real`.
+pub fn place_of(v: (i32, i32, i32, i32), real: &[Monitor]) -> Option<Place> {
+    let (x, y, w, h) = v;
+    real.iter().find_map(|a| {
+        let (ax, ay, aw, ah) = a.rect;
+        let rows = y < ay + ah && ay < y + h;
+        let cols = x < ax + aw && ax < x + w;
+        let (side, along) = match () {
+            _ if rows && x + w == ax => (Side::Left, y - ay),
+            _ if rows && x == ax + aw => (Side::Right, y - ay),
+            _ if cols && y + h == ay => (Side::Above, x - ax),
+            _ if cols && y == ay + ah => (Side::Below, x - ax),
+            _ => return None,
+        };
+        Some(Place { anchor: a.connector.clone(), side, along })
+    })
+}
+
+/// The top left corner for a monitor `size` at `place`, still touching its anchor; None when the
+/// anchor is gone or that spot covers another monitor.
+pub fn spot(place: &Place, size: (i32, i32), real: &[Monitor]) -> Option<(i32, i32)> {
+    let (w, h) = size;
+    let (ax, ay, aw, ah) = real.iter().find(|m| m.connector == place.anchor)?.rect;
+    let (x, y) = match place.side {
+        Side::Left => (ax - w, ay + place.along.clamp(1 - h, ah - 1)),
+        Side::Right => (ax + aw, ay + place.along.clamp(1 - h, ah - 1)),
+        Side::Above => (ax + place.along.clamp(1 - w, aw - 1), ay - h),
+        Side::Below => (ax + place.along.clamp(1 - w, aw - 1), ay + ah),
+    };
+    let covers = real.iter().any(|m| {
+        let (mx, my, mw, mh) = m.rect;
+        x < mx + mw && mx < x + w && y < my + mh && my < y + h
+    });
+    (!covers).then_some((x, y))
+}
+
+/// Right of the rightmost real monitor, level with its top.
+pub fn default_place(real: &[Monitor]) -> Option<Place> {
+    let a = real.iter().max_by_key(|m| (m.rect.0 + m.rect.2, -m.rect.1))?;
+    Some(Place { anchor: a.connector.clone(), side: Side::Right, along: 0 })
+}
+
+/// Puts the virtual monitor `connector` at `scale` and at `place` (else right of the real ones),
+/// the real monitors kept where they are relative to each other, for this session only (Mutter's
+/// temporary method: nothing saved to monitors.xml). Its new top left corner.
+pub async fn place_virtual(conn: &zbus::Connection, connector: &str, scale: f64, place: Option<&Place>) -> Result<(i32, i32)> {
     const DC: &str = "org.gnome.Mutter.DisplayConfig";
     let reply = conn.call_method(Some(DC), "/org/gnome/Mutter/DisplayConfig", Some(DC), "GetCurrentState", &()).await?;
-    let (serial, monitors, logical, _): (u32, Vec<MonitorInfo>, Vec<Logical>, HashMap<String, OwnedValue>) = reply.body().deserialize()?;
+    let (serial, monitors, logical, props): (u32, Vec<MonitorInfo>, Vec<Logical>, HashMap<String, OwnedValue>) = reply.body().deserialize()?;
+    let layout_logical = props.get("layout-mode").and_then(|v| u32::try_from(v.clone()).ok()).unwrap_or(1) == 1;
     let current_mode = |c: &str| {
         let m = monitors.iter().find(|m| m.0 .0 == c)?;
-        m.1.iter().find(|mode| mode.6.get("is-current").and_then(|v| bool::try_from(v.clone()).ok()).unwrap_or(false)).map(|mode| mode.0.clone())
+        m.1.iter().find(|mode| mode.6.get("is-current").and_then(|v| bool::try_from(v.clone()).ok()).unwrap_or(false))
     };
+    let real: Vec<Monitor> = monitors_of(&monitors, &logical, layout_logical).into_iter().filter(|m| !m.connector.starts_with("Meta-")).collect();
+    let mode = current_mode(connector).ok_or_else(|| anyhow!("{connector} has no current mode"))?;
+    let size = if layout_logical { ((mode.1 as f64 / scale).round() as i32, (mode.2 as f64 / scale).round() as i32) } else { (mode.1, mode.2) };
+    let at = place
+        .and_then(|p| spot(p, size, &real))
+        .or_else(|| spot(&default_place(&real)?, size, &real))
+        .ok_or_else(|| anyhow!("no real monitor to put {connector} beside"))?;
     let mut config = Vec::new();
     for l in &logical {
         let mut specs = Vec::new();
         for spec in &l.5 {
             let mode = current_mode(&spec.0).ok_or_else(|| anyhow!("{} has no current mode", spec.0))?;
-            specs.push((spec.0.clone(), mode, HashMap::<String, Value>::new()));
+            specs.push((spec.0.clone(), mode.0.clone(), HashMap::<String, Value>::new()));
         }
-        let s = if l.5.iter().any(|spec| spec.0 == connector) { scale } else { l.2 };
-        config.push((l.0, l.1, s, l.3, l.4, specs));
+        let ours = l.5.iter().any(|spec| spec.0 == connector);
+        let (x, y) = if ours { at } else { (l.0, l.1) };
+        config.push((x, y, if ours { scale } else { l.2 }, l.3, l.4, specs));
+    }
+    // Mutter wants the layout's top left at 0,0.
+    let (min_x, min_y) = config.iter().fold((i32::MAX, i32::MAX), |(a, b), c| (a.min(c.0), b.min(c.1)));
+    for c in &mut config {
+        (c.0, c.1) = (c.0 - min_x, c.1 - min_y);
     }
     // 1: temporary.
     conn.call_method(Some(DC), "/org/gnome/Mutter/DisplayConfig", Some(DC), "ApplyMonitorsConfig", &(serial, 1u32, config, HashMap::<String, Value>::new()))
         .await
         .context("DisplayConfig.ApplyMonitorsConfig")?;
-    Ok(())
+    Ok((at.0 - min_x, at.1 - min_y))
 }
 
 /// The Desktop's stops, in the button's order (Sill's `DesktopDisplays.candidates`): left to
@@ -339,5 +415,44 @@ mod tests {
         let stacked = [m("B", 0, 1080), m("A", 0, 0)];
         assert_eq!(names(desktop_stops(&stacked, "B")), ["B", "A"]);
         assert_eq!(names(desktop_stops(&[m("DP-3", 0, 0)], "DP-3")), ["DP-3"]);
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+
+    fn mon(c: &str, rect: (i32, i32, i32, i32)) -> Monitor {
+        Monitor { connector: c.into(), name: c.into(), rect }
+    }
+
+    #[test]
+    fn the_virtual_monitor_goes_back_where_it_was_at_any_size() {
+        // The two LG screens side by side, 1920×1080 pt each.
+        let real = [mon("DP-3", (0, 0, 1920, 1080)), mon("DP-1", (1920, 0, 1920, 1080))];
+        // Put left of DP-3, 100 pt down; then remade taller and narrower.
+        let p = place_of((-744, 100, 744, 1133), &real).unwrap();
+        assert_eq!(p, Place { anchor: "DP-3".into(), side: Side::Left, along: 100 });
+        assert_eq!(spot(&p, (600, 800), &real), Some((-600, 100)));
+        // Below DP-1.
+        let p = place_of((2000, 1080, 800, 600), &real).unwrap();
+        assert_eq!((p.anchor.as_str(), p.side, p.along), ("DP-1", Side::Below, 80));
+        assert_eq!(spot(&p, (1000, 700), &real), Some((2000, 1080)));
+        // Still touching when far along: kept to the anchor's edge.
+        let p = Place { anchor: "DP-1".into(), side: Side::Right, along: 5000 };
+        assert_eq!(spot(&p, (744, 1133), &real), Some((3840, 1079)));
+        // A spot on another monitor, or a gone anchor: none.
+        let p = Place { anchor: "DP-3".into(), side: Side::Right, along: 0 };
+        assert_eq!(spot(&p, (744, 1133), &real), None);
+        assert_eq!(spot(&Place { anchor: "HDMI-1".into(), ..p }, (744, 1133), &real), None);
+        // Not touching any: no place.
+        assert_eq!(place_of((5000, 0, 100, 100), &real), None);
+    }
+
+    #[test]
+    fn first_time_it_goes_right_of_the_rightmost() {
+        let real = [mon("DP-3", (0, 0, 1920, 1080)), mon("DP-1", (1920, 200, 1920, 1080))];
+        let p = default_place(&real).unwrap();
+        assert_eq!(spot(&p, (744, 1133), &real), Some((3840, 200)));
     }
 }

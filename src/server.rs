@@ -1106,6 +1106,11 @@ impl Server {
             && st.mutter_ids.get(&w).is_some_and(|m| Some(*m) != st.stage_failed)
     }
 
+    /// Where the virtual monitor's place is kept: beside the settings (None: not kept).
+    pub fn virtual_place_path(&self) -> Option<PathBuf> {
+        self.state.lock().unwrap().settings_path.as_ref().map(|p| p.with_file_name("virtual-monitor.json"))
+    }
+
     /// The monitor to stage the streamed window on now, if it is staged (the capture side asks as
     /// it records it); None before any viewport.
     pub fn stage_size(&self) -> Option<VirtualSize> {
