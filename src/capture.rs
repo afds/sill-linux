@@ -1495,6 +1495,9 @@ async fn carry_windows(s: &crate::shell::Client, windows: Vec<Carried>, to: (i32
         if cancel.load(Ordering::Relaxed) {
             return windows[i..].to_vec();
         }
+        // Where the monitor is now: the layout moves again as the old one goes (the real monitors
+        // take back its room), and the host's rectangle follows it.
+        let to = (*VIRTUAL_RECT.lock().unwrap()).unwrap_or(to);
         let (x, y, w, h) = carried_frame(*at, *size, to);
         // GNOME moves a maximized or full-screen window only once it is not (staging found the
         // same): each step once the one before has landed.
