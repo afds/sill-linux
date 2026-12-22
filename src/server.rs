@@ -926,6 +926,15 @@ impl Server {
             other => other,
         };
         if chosen == st.active {
+            // A window whose staging failed, picked again: it is tried again (out of full screen now, say).
+            if let Some(m) = Self::active_mutter_id(&st)
+                && st.stage_failed == Some(m) {
+                st.stage_failed = None;
+                if Self::staged(&st) {
+                    println!("Virtual Display: window {m} picked again, onto its own monitor.");
+                    let _ = self.control.send(Control::Remake(Source::Window(m)));
+                }
+            }
             if let Some(c) = st.clients.get(&id) {
                 let _ = c.tx.send(self.window_list(&st));
             }
@@ -2019,7 +2028,14 @@ mod tests {
         // Staging failed: recorded again as a plain window, until it is picked anew.
         server.stage_failed(77, true);
         assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Fit(77, 1133, 744)), "plain: Aa fits it");
         assert_eq!(server.stage_size(77), None);
+        // Picked again (out of full screen, say): staged again.
+        pick(&mut s, br#"{"window":{"_0":1}}"#);
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
+        assert!(server.stage_size(77).is_some());
+        server.stage_failed(77, true);
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
         pick(&mut s, br#"{"desktop":{}}"#);
         pick(&mut s, br#"{"window":{"_0":1}}"#);
         thread::sleep(Duration::from_millis(200));
