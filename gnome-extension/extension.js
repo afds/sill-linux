@@ -160,6 +160,32 @@ function byId(id) {
     return global.display.list_all_windows().find(w => w.get_id() === id) ?? null;
 }
 
+// Whether a monitor is one Mutter made for a screen cast (a Virtual Desktop or a Virtual Display).
+function virtualMonitor(index) {
+    const manager = global.backend.get_monitor_manager();
+    for (let i = 0; i < 8; i++) {
+        if (manager.get_monitor_for_connector(`Meta-${i}`) === index)
+            return true;
+    }
+    return false;
+}
+
+// Ubuntu Dock and Dash to Dock, with "show on all monitors", put a dock on the virtual monitor too,
+// where it takes room from the streamed window. Drop that one dock once it has been built.
+function dropVirtualDock(actor) {
+    if (actor.constructor.name !== 'DockedDash')
+        return;
+    GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        try {
+            if (!actor.isMain && actor.get_parent() && virtualMonitor(actor.monitorIndex))
+                actor.destroy();
+        } catch (_e) {
+            // The dock was rebuilt (and this one disposed) before the idle ran.
+        }
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
 class Service {
     constructor() {
         this._tracker = Shell.WindowTracker.get_default();
@@ -701,6 +727,7 @@ class Service {
             if (type === Meta.SelectionType.SELECTION_CLIPBOARD)
                 this._dbus?.emit_signal('ClipboardChanged', null);
         });
+        this._uiAddedSignal = Main.layoutManager.uiGroup.connect('child-added', (_g, actor) => dropVirtualDock(actor));
         this._signals.push(global.display.connect('window-created', (_d, w) => {
             this._watch(w);
             this.changed();
@@ -724,6 +751,10 @@ class Service {
             this._selectionSignal = 0;
         }
         this._signals = [];
+        if (this._uiAddedSignal) {
+            Main.layoutManager.uiGroup.disconnect(this._uiAddedSignal);
+            this._uiAddedSignal = 0;
+        }
         for (const w of [...this._windowSignals.keys()])
             this._unwatch(w);
         if (this._pending) {
