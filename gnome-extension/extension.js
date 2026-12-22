@@ -173,7 +173,7 @@ function virtualMonitor(index) {
 // Ubuntu Dock and Dash to Dock, with "show on all monitors", put a dock on the virtual monitor too,
 // where it takes room from the streamed window. Drop that one dock once it has been built.
 function dropVirtualDock(actor) {
-    if (actor.constructor.name !== 'DockedDash')
+    if (actor.name !== 'dashtodockContainer')
         return;
     GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
         try {
