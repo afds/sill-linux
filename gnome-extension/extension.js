@@ -174,10 +174,14 @@ function virtualMonitor(index) {
 
 // Ubuntu Dock and Dash to Dock, with "show on all monitors", put a dock on the virtual monitor too,
 // where it takes room from the streamed window. Drop that one dock once it has been built.
+// Those waiting (removed on disable, as a main-loop source must be).
+const dockIdles = new Set();
+
 function dropVirtualDock(actor) {
     if (actor.name !== 'dashtodockContainer')
         return;
-    GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+    const idle = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        dockIdles.delete(idle);
         try {
             if (!actor.isMain && actor.get_parent() && virtualMonitor(actor.monitorIndex))
                 actor.destroy();
@@ -186,6 +190,7 @@ function dropVirtualDock(actor) {
         }
         return GLib.SOURCE_REMOVE;
     });
+    dockIdles.add(idle);
 }
 
 class Service {
@@ -761,6 +766,9 @@ class Service {
             Main.layoutManager.uiGroup.disconnect(this._uiAddedSignal);
             this._uiAddedSignal = 0;
         }
+        for (const idle of dockIdles)
+            GLib.source_remove(idle);
+        dockIdles.clear();
         for (const w of [...this._windowSignals.keys()])
             this._unwatch(w);
         if (this._pending) {
