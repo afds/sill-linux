@@ -123,6 +123,32 @@ pub enum Ended {
     Failed(String),
 }
 
+/// The Virtual Desktop's id among the Desktop's stops: a display's (the top bit), never a monitor's
+/// (their ids keep bit 62 clear).
+pub const VIRTUAL_DESKTOP: u64 = 1 << 63 | 1 << 62;
+
+/// The Virtual Desktop's size in its pixels (twice its points) and refresh rate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VirtualSize {
+    pub width: i32,
+    pub height: i32,
+    pub hz: i32,
+}
+
+impl VirtualSize {
+    /// Sill's `VirtualDesktopSize`: the device's panel in whole points, grown until its shorter side
+    /// is 800 or shrunk until its longer is 4096 (keeping its shape, then each side held to
+    /// 800…4096), at 2×; its rate the device's, 24 to `max_fps`. No viewport: 1920 × 1080 at 60.
+    pub fn of(viewport: Option<&Viewport>, max_fps: i64) -> VirtualSize {
+        let (w, h) = viewport.map(|v| (v.width, v.height)).unwrap_or((1920.0, 1080.0));
+        let (w, h) = (w.round().max(1.0), h.round().max(1.0));
+        let k = if w.min(h) < 800.0 { 800.0 / w.min(h) } else if w.max(h) > 4096.0 { 4096.0 / w.max(h) } else { 1.0 };
+        let side = |x: f64| (x * k).round().clamp(800.0, 4096.0) as i32;
+        let hz = viewport.and_then(|v| v.fps).unwrap_or(60).clamp(24, max_fps.max(24)) as i32;
+        VirtualSize { width: side(w) * 2, height: side(h) * 2, hz }
+    }
+}
+
 /// What is streamed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Source {
@@ -196,6 +222,8 @@ struct Client {
     audio_epoch: Option<u16>,
     /// Told sharing ended here (`sharing_ended`): nothing it sends until it goes starts it again.
     told_ended: bool,
+    /// Its key is paired (kind 16's `sessionPaired`): only such a session sets the Virtual Desktop.
+    paired: bool,
 }
 
 struct State {
@@ -227,7 +255,13 @@ struct State {
     /// Counts the times the last device left: a wait to stop the stream ends only its own time.
     left_at: u64,
     /// The Desktop's stops (kind 47): None the main monitor, else a display's id; with its name.
+    /// The monitors' (`monitor_stops`), then the Virtual Desktop's while it is on.
     stops: Vec<(Option<u64>, String)>,
+    monitor_stops: Vec<(Option<u64>, String)>,
+    /// GNOME's own screen-cast API is in use: the Virtual Desktop can be made.
+    virtual_available: bool,
+    /// The size the Virtual Desktop was last made (or asked) at.
+    virtual_made: Option<VirtualSize>,
     /// The stop the Desktop shows, or comes back to while a window streams.
     stop: usize,
     /// Who moves this machine's pointer (kind 26).
@@ -283,6 +317,9 @@ impl Server {
                 cursor: None,
                 left_at: 0,
                 stops: Vec::new(),
+                monitor_stops: Vec::new(),
+                virtual_available: false,
+                virtual_made: None,
                 stop: 0,
             })),
             control,
@@ -335,7 +372,7 @@ impl Server {
         }
     }
 
-    fn settings_message(&self, st: &State, answering: Option<i64>) -> Vec<u8> {
+    fn settings_message(&self, st: &State, answering: Option<i64>, paired: bool) -> Vec<u8> {
         let apply = Self::apply_of(st);
         let stream = match (st.active, st.encoded) {
             (StreamSource::None, _) | (_, None) => None,
@@ -347,22 +384,26 @@ impl Server {
                 on_virtual_display: false,
             }),
         };
-        let state = settings::state(&st.settings, st.software_encoder, st.sound, stream, answering);
+        let virtual_desktop = st.virtual_available.then(|| {
+            let shown = Self::virtual_shown(st);
+            let size = if shown { st.virtual_made } else { None }.unwrap_or_else(|| VirtualSize::of(st.viewport.as_ref(), st.settings.max_fps));
+            settings::VirtualDesktopState {
+                available: true,
+                shown,
+                size: Some(format!("{}x{}@2", size.width / 2, size.height / 2)),
+                hz: Some(size.hz as i64),
+            }
+        });
+        let mut state = settings::state(&st.settings, st.software_encoder, st.sound, stream, answering, virtual_desktop);
+        state.session_paired = Some(paired);
         protocol::message(kind::HOST_SETTINGS, protocol::now(), false, &serde_json::to_vec(&state).unwrap())
     }
 
     /// Kind 16 to every device; with `answering`, that device's token goes to it alone.
     fn broadcast_settings(&self, st: &State, answering: Option<(u64, i64)>) {
-        let plain = self.settings_message(st, None);
         for (id, c) in &st.clients {
-            match answering {
-                Some((aid, token)) if aid == *id => {
-                    let _ = c.tx.send(self.settings_message(st, Some(token)));
-                }
-                _ => {
-                    let _ = c.tx.send(plain.clone());
-                }
-            }
+            let token = answering.filter(|(aid, _)| aid == id).map(|(_, t)| t);
+            let _ = c.tx.send(self.settings_message(st, token, c.paired));
         }
     }
 
@@ -374,7 +415,15 @@ impl Server {
     fn change_settings(&self, id: u64, change: HostSettingsChange) {
         let mut st = self.state.lock().unwrap();
         let label = st.clients.get(&id).map(|c| c.label.clone()).unwrap_or_default();
-        let (next, refused) = settings::accept(st.settings, &change);
+        let (mut next, mut refused) = settings::accept(st.settings, &change);
+        if change.virtual_desktop.is_some() && !st.clients.get(&id).is_some_and(|c| c.paired) {
+            next.virtual_desktop = st.settings.virtual_desktop;
+            refused.push("the Virtual Desktop (only from a paired device)".into());
+        }
+        if next.virtual_desktop && !st.virtual_available {
+            next.virtual_desktop = st.settings.virtual_desktop;
+            refused.push("the Virtual Desktop (needs GNOME's own screen-cast API, not --portal)".into());
+        }
         if next != st.settings {
             println!(
                 "Settings from {label}: {}",
@@ -386,6 +435,9 @@ impl Server {
                     eprintln!("Settings: could not save {}: {e}", path.display());
                 }
             self.reapply(&st);
+            if next.virtual_desktop != st.stops.iter().any(|s| s.0 == Some(VIRTUAL_DESKTOP)) {
+                self.restop(&mut st);
+            }
         }
         if !refused.is_empty() {
             println!("Settings from {label} refused: {}", refused.join(", "));
@@ -481,7 +533,7 @@ impl Server {
         let door = match &self.door {
             Door::Plain => {
                 drop(pending);
-                return self.session(stream, peer_text).await;
+                return self.session(stream, peer_text, false).await;
             }
             Door::Tls(d) => d.clone(),
         };
@@ -498,9 +550,9 @@ impl Server {
         let Some(fingerprint) = fingerprint else { return println!("TLS from {peer_text} without a P-256 key: closed") };
         match door.admit(alpn.as_deref(), &fingerprint) {
             Admission::Pairing => door.serve_pairing(tls, fingerprint, peer_text).await,
-            Admission::Session(label) => {
+            Admission::Session(label, paired) => {
                 drop(pending);
-                self.session(tls, format!("{label} at {peer_text}")).await
+                self.session(tls, format!("{label} at {peer_text}"), paired).await
             }
             Admission::Refuse(goodbye) => {
                 let mut tls = tls;
@@ -527,6 +579,7 @@ impl Server {
             desktop_displays: (st.stops.len() >= 2).then_some(st.stops.len() as i64),
             desktop_display: (st.stops.len() >= 2).then_some(st.stop as i64 + 1),
             desktop_display_names: (st.stops.len() >= 2).then(|| st.stops.iter().map(|(_, n)| n.clone()).collect()),
+            desktop_virtual: st.stops.iter().position(|s| s.0 == Some(VIRTUAL_DESKTOP)).filter(|_| st.stops.len() >= 2).map(|i| i as i64 + 1),
             recordings: Some(1),
         };
         protocol::message(kind::WINDOW_LIST, protocol::now(), false, &serde_json::to_vec(&list).unwrap())
@@ -534,7 +587,7 @@ impl Server {
 
     /// One session, on any byte stream (plain TCP or TLS): the window list, then frames,
     /// ticks and pongs out; the device's messages in.
-    async fn session<S: AsyncRead + AsyncWrite + Send + 'static>(&self, stream: S, peer: String) {
+    async fn session<S: AsyncRead + AsyncWrite + Send + 'static>(&self, stream: S, peer: String, paired: bool) {
         let (mut rd, mut wr) = tokio::io::split(stream);
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (close_tx, mut close_rx) = watch::channel(false);
@@ -551,7 +604,7 @@ impl Server {
             let id = st.next_id;
             st.next_id += 1;
             let _ = tx.send(self.window_list(&st));
-            let _ = tx.send(self.settings_message(&st, None));
+            let _ = tx.send(self.settings_message(&st, None, paired));
             // After the window list and the settings, as Sill for Mac: where to find this machine
             // from away (only over TLS, where the device can check the signature).
             if let Some(m) = self.mac_info_message(&crate::remote::addresses()) {
@@ -583,6 +636,7 @@ impl Server {
                     audio: false,
                     audio_epoch: None,
                     told_ended: false,
+                    paired,
                 },
             );
             if st.active != StreamSource::None {
@@ -699,6 +753,13 @@ impl Server {
                         // Aa set to Off (a scale, then none): the window goes back, as when it stops streaming.
                         let off = st.viewport.as_ref().is_some_and(|was| was.scale.is_some()) && v.scale.is_none();
                         st.viewport = Some(v.clone());
+                        // The Virtual Desktop follows the device: made again at its new size.
+                        let size = VirtualSize::of(Some(&v), st.settings.max_fps);
+                        if Self::virtual_shown(&st) && st.virtual_made.is_some_and(|m| m != size) {
+                            println!("Virtual Desktop: {}×{} pt at {} Hz now, for client {id}.", size.width / 2, size.height / 2, size.hz);
+                            st.virtual_made = Some(size);
+                            let _ = self.control.send(Control::Start(Source::Window(VIRTUAL_DESKTOP)));
+                        }
                         if let Some(fit) = Self::fit_control(&st) {
                             let _ = self.control.send(fit);
                         } else if off && matches!(st.active, StreamSource::Window(_)) {
@@ -953,9 +1014,39 @@ impl Server {
     }
 
     /// The Desktop's stops: the main monitor first, then each other display (`mutter::desktop_stops`).
-    /// The stop shown is kept while it is still there; gone, the Desktop goes back to the main one.
     pub fn set_desktop_stops(&self, stops: Vec<(Option<u64>, String)>) {
         let mut st = self.state.lock().unwrap();
+        st.monitor_stops = stops;
+        self.restop(&mut st);
+    }
+
+    /// GNOME's own screen-cast API is in use, so the Virtual Desktop can be made.
+    pub fn set_virtual_available(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.virtual_available = true;
+        self.restop(&mut st);
+        self.broadcast_settings(&st, None);
+    }
+
+    /// The size to make the Virtual Desktop at now (the capture side asks as it makes it).
+    pub fn virtual_size(&self) -> VirtualSize {
+        let mut st = self.state.lock().unwrap();
+        let size = VirtualSize::of(st.viewport.as_ref(), st.settings.max_fps);
+        st.virtual_made = Some(size);
+        size
+    }
+
+    fn virtual_shown(st: &State) -> bool {
+        st.active == StreamSource::Desktop && st.stops.get(st.stop).is_some_and(|s| s.0 == Some(VIRTUAL_DESKTOP))
+    }
+
+    /// The stops again: the monitors', then the Virtual Desktop while it is on. The stop shown is
+    /// kept while it is still there; gone, the Desktop goes back to the main one.
+    fn restop(&self, st: &mut State) {
+        let mut stops = st.monitor_stops.clone();
+        if st.virtual_available && st.settings.virtual_desktop {
+            stops.push((Some(VIRTUAL_DESKTOP), "Virtual".into()));
+        }
         if st.stops == stops {
             return;
         }
@@ -967,7 +1058,7 @@ impl Server {
             println!("Desktop: its display went; back to the main one.");
             let _ = self.control.send(Control::Start(Source::Desktop));
         }
-        let list = self.window_list(&st);
+        let list = self.window_list(st);
         for c in st.clients.values() {
             let _ = c.tx.send(list.clone());
         }
@@ -1442,6 +1533,9 @@ fn describe_change(a: &Settings, b: &Settings) -> String {
     if a.send_audio != b.send_audio {
         parts.push(format!("Send Audio {}", if b.send_audio { "on" } else { "off" }));
     }
+    if a.virtual_desktop != b.virtual_desktop {
+        parts.push(format!("Virtual Desktop {}", if b.virtual_desktop { "on" } else { "off" }));
+    }
     parts.join(", ")
 }
 
@@ -1668,6 +1762,62 @@ mod tests {
     }
 
     #[test]
+    fn the_virtual_desktop_is_the_last_stop_and_follows_the_device() {
+        let (server, crx, addr) = start();
+        server.set_desktop_stops(vec![(None, "Main".into())]);
+        server.set_virtual_available();
+        let mut s = StdStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let list = |s: &mut StdStream| serde_json::from_slice::<WindowList>(&read_until(s, kind::WINDOW_LIST).1).unwrap();
+        // The encoder's settings come and go with the viewports' rates.
+        let next = || loop {
+            match crx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Control::Apply(_)) => continue,
+                other => break other.ok(),
+            }
+        };
+        let settings = |s: &mut StdStream| serde_json::from_slice::<serde_json::Value>(&read_until(s, kind::HOST_SETTINGS).1).unwrap();
+        assert_eq!(list(&mut s).desktop_virtual, None, "off by default");
+        let first = settings(&mut s);
+        assert_eq!((&first["settings"]["virtualDesktop"], &first["sessionPaired"]), (&false.into(), &false.into()));
+        // An unpaired session (the plain door's) may not turn it on.
+        s.write_all(&protocol::message(kind::CHANGE_SETTINGS, 0.0, false, br#"{"token":1,"virtualDesktop":true}"#)).unwrap();
+        assert_eq!(settings(&mut s)["settings"]["virtualDesktop"], false);
+        server.state.lock().unwrap().clients.values_mut().for_each(|c| c.paired = true);
+        s.write_all(&protocol::message(kind::CHANGE_SETTINGS, 0.0, false, br#"{"token":1,"virtualDesktop":true}"#)).unwrap();
+        let l = list(&mut s);
+        assert_eq!((l.desktop_displays, l.desktop_virtual), (Some(2), Some(2)));
+        s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":1133,"height":744,"fps":120}"#)).unwrap();
+        select_desktop(&mut s);
+        assert_eq!(next().unwrap(), Control::Start(Source::Desktop));
+        s.write_all(&protocol::message(kind::NEXT_DISPLAY, 0.0, false, &[])).unwrap();
+        assert_eq!(next().unwrap(), Control::Start(Source::Window(VIRTUAL_DESKTOP)));
+        // The capture side asks its size as it makes it: the panel's, grown to 800 points.
+        assert_eq!(server.virtual_size(), VirtualSize { width: 2436, height: 1600, hz: 120 });
+        // Turned: made again; the same size again: left as it is.
+        s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":744,"height":1133,"fps":120}"#)).unwrap();
+        assert_eq!(next().unwrap(), Control::Start(Source::Window(VIRTUAL_DESKTOP)));
+        s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":744,"height":1133,"fps":120}"#)).unwrap();
+        assert_eq!(next(), None);
+        // Turned off while it shows: back to the main monitor.
+        s.write_all(&protocol::message(kind::CHANGE_SETTINGS, 0.0, false, br#"{"token":2,"virtualDesktop":false}"#)).unwrap();
+        assert_eq!(next().unwrap(), Control::Start(Source::Desktop));
+        while list(&mut s).desktop_virtual.is_some() {} // the lists sent before it
+    }
+
+    #[test]
+    fn virtual_desktop_sizes() {
+        let v = |width, height, fps| Viewport { width, height, scale: None, fps, room: None };
+        let of = |v: Option<&Viewport>| { let s = VirtualSize::of(v, 120); (s.width / 2, s.height / 2, s.hz) };
+        assert_eq!(of(Some(&v(1366.0, 1024.0, Some(120)))), (1366, 1024, 120));
+        assert_eq!(of(Some(&v(1133.4, 744.0, None))), (1218, 800, 60), "an iPad mini: grown to 800");
+        assert_eq!(of(Some(&v(8000.0, 4500.0, Some(240)))), (4096, 2304, 120), "shrunk to 4096; the rate held to the limit");
+        assert_eq!(of(Some(&v(5000.0, 100.0, Some(10)))), (4096, 800, 24), "no device's shape: each side held");
+        assert_eq!(of(None), (1920, 1080, 60));
+        assert_eq!(VirtualSize::of(Some(&v(1000.0, 1000.0, Some(120))), 60).hz, 60);
+    }
+
+    #[test]
     fn joining_client_asks_for_keyframe() {
         let (_server, crx, addr) = start();
         let mut a = StdStream::connect(addr).unwrap();
@@ -1725,7 +1875,7 @@ mod tests {
         let mut st = server.state.lock().unwrap();
         st.wire_ids.insert(77, 1);
         st.mutter_ids.insert(1, 77);
-        st.viewport = Some(Viewport { width: 1180.0, height: 760.0, scale: Some(1.5), fps: None });
+        st.viewport = Some(Viewport { width: 1180.0, height: 760.0, scale: Some(1.5), fps: None, room: None });
         assert_eq!(Server::fit_control(&st), None, "the Desktop is never resized");
         st.active = StreamSource::Window(1);
         assert_eq!(Server::fit_control(&st), Some(Control::Fit(77, 787, 507)));

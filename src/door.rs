@@ -66,8 +66,8 @@ impl PairResult {
 
 pub enum Admission {
     Pairing,
-    /// A session; the label names the device for the log.
-    Session(String),
+    /// A session; the label names the device for the log; whether its key is paired.
+    Session(String, bool),
     /// Closed, with this goodbye's JSON first if any.
     Refuse(Option<String>),
 }
@@ -160,8 +160,8 @@ impl PairingDoor {
         match alpn {
             Some(a) if a == crate::tls::PAIRING_ALPN => Admission::Pairing,
             Some(a) if a == crate::tls::SESSION_ALPN => match self.paired_device(fingerprint) {
-                Some(d) => Admission::Session(d.name),
-                None if !self.require_pairing => Admission::Session(format!("an unpaired device (key {}…)", &b64url(fingerprint)[..8])),
+                Some(d) => Admission::Session(d.name, true),
+                None if !self.require_pairing => Admission::Session(format!("an unpaired device (key {}…)", &b64url(fingerprint)[..8]), false),
                 None => {
                     println!("Refused a session from an unpaired key ({}…): pairing is required.", &b64url(fingerprint)[..8]);
                     Admission::Refuse(Some(r#"{"reason":"pairingRequired"}"#.into()))

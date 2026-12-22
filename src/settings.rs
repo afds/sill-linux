@@ -13,6 +13,9 @@
 //! - Prioritize Speed: this host always runs NVENC at its lowest-latency preset, so it says on and
 //!   refuses off (the panel shows "kept its setting").
 //! - Virtual Display: not on Linux (unavailable, with a note). Direct Wireless: no row (nil).
+//! - Virtual Desktop (`virtualDesktop`): a monitor of the device's own, the Desktop's last stop
+//!   (`server::VIRTUAL_DESKTOP`); off unless turned on, for every device. Nil (no row) without
+//!   GNOME's own screen-cast API. Open Apps on it (`virtualDesktopApps`): nil, not on this host.
 //! - Send Audio (`sendAudio`): this machine's sound to the devices that play it, on unless turned
 //!   off, for every device (any device's switch sets it); nil from a host without sound
 //!   (`--no-audio`, or no libfdk-aac), which the app shows disabled.
@@ -35,6 +38,8 @@ pub struct Settings {
     /// Saved before there was sound: on.
     #[serde(rename = "sendAudio", default = "on")]
     pub send_audio: bool,
+    #[serde(rename = "virtualDesktop", default)]
+    pub virtual_desktop: bool,
 }
 
 fn on() -> bool {
@@ -43,7 +48,7 @@ fn on() -> bool {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { max_fps: 120, bitrate: 15_000_000, capture_scale: 1.0, send_audio: true }
+        Settings { max_fps: 120, bitrate: 15_000_000, capture_scale: 1.0, send_audio: true, virtual_desktop: false }
     }
 }
 
@@ -91,6 +96,20 @@ pub struct StreamSettings {
     /// Send Audio; nil from a host without sound.
     #[serde(rename = "sendAudio", skip_serializing_if = "Option::is_none")]
     pub send_audio: Option<bool>,
+    /// The Virtual Desktop; nil from a host that cannot make one.
+    #[serde(rename = "virtualDesktop", skip_serializing_if = "Option::is_none")]
+    pub virtual_desktop: Option<bool>,
+}
+
+/// `VirtualDesktopState`: whether it shows now, and its size ("1376x1032@2") and rate.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct VirtualDesktopState {
+    pub available: bool,
+    pub shown: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hz: Option<i64>,
 }
 
 /// `RunningStream`.
@@ -118,6 +137,11 @@ pub struct HostSettingsState {
     pub stream: Option<RunningStream>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answering: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub virtual_desktop_state: Option<VirtualDesktopState>,
+    /// This connection's key is paired (the server sets it per connection).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_paired: Option<bool>,
 }
 
 /// `HostSettingsChange` (kind 17): only the fields one control changed, and a token.
@@ -137,6 +161,10 @@ pub struct HostSettingsChange {
     pub direct_wireless: Option<bool>,
     #[serde(rename = "sendAudio")]
     pub send_audio: Option<bool>,
+    #[serde(rename = "virtualDesktop")]
+    pub virtual_desktop: Option<bool>,
+    #[serde(rename = "virtualDesktopApps")]
+    pub virtual_desktop_apps: Option<bool>,
 }
 
 /// Applies what a device may set; returns the new settings and what was refused, in words for
@@ -165,12 +193,20 @@ pub fn accept(current: Settings, c: &HostSettingsChange) -> (Settings, Vec<Strin
     if c.direct_wireless.is_some() {
         refused.push("direct wireless (not on this host)".into());
     }
+    // Only from a paired session: the server refuses it from any other.
+    if let Some(v) = c.virtual_desktop {
+        s.virtual_desktop = v;
+    }
+    if c.virtual_desktop_apps.is_some() {
+        refused.push("open apps on the Virtual Desktop (not on this host)".into());
+    }
     (s, refused)
 }
 
 /// The state a device is sent.
 /// `sound`: this host sends sound (audio.rs found its encoder).
-pub fn state(s: &Settings, software: bool, sound: bool, stream: Option<RunningStream>, answering: Option<i64>) -> HostSettingsState {
+/// `virtual_desktop`: this host can make the Virtual Desktop, and how it is now; None: it cannot.
+pub fn state(s: &Settings, software: bool, sound: bool, stream: Option<RunningStream>, answering: Option<i64>, virtual_desktop: Option<VirtualDesktopState>) -> HostSettingsState {
     HostSettingsState {
         settings: StreamSettings {
             max_fps: s.max_fps,
@@ -179,6 +215,7 @@ pub fn state(s: &Settings, software: bool, sound: bool, stream: Option<RunningSt
             prioritize_speed: true,
             virtual_display: false,
             send_audio: sound.then_some(s.send_audio),
+            virtual_desktop: virtual_desktop.is_some().then_some(s.virtual_desktop),
         },
         persistent: true,
         virtual_display_available: false,
@@ -186,6 +223,8 @@ pub fn state(s: &Settings, software: bool, sound: bool, stream: Option<RunningSt
         software_encoder: software,
         stream,
         answering,
+        virtual_desktop_state: virtual_desktop,
+        session_paired: None,
     }
 }
 
@@ -196,7 +235,7 @@ mod tests {
     #[test]
     fn state_json_is_sills() {
         let s = Settings::default();
-        let st = state(&s, false, true, Some(RunningStream { width: 1920, height: 1080, fps: 60, mbps: 15, on_virtual_display: false }), Some(3));
+        let st = state(&s, false, true, Some(RunningStream { width: 1920, height: 1080, fps: 60, mbps: 15, on_virtual_display: false }), Some(3), None);
         let v = serde_json::to_value(&st).unwrap();
         assert_eq!(
             v,
@@ -210,9 +249,14 @@ mod tests {
                 "answering": 3
             })
         );
-        let bare = serde_json::to_value(state(&s, true, false, None, None)).unwrap();
+        let bare = serde_json::to_value(state(&s, true, false, None, None, None)).unwrap();
         assert!(bare.get("stream").is_none() && bare.get("answering").is_none());
         assert!(bare["settings"].get("sendAudio").is_none(), "a host without sound says nil");
+        assert!(bare["settings"].get("virtualDesktop").is_none() && bare.get("virtualDesktopState").is_none());
+        let vd = VirtualDesktopState { available: true, shown: true, size: Some("1376x1032@2".into()), hz: Some(120) };
+        let v = serde_json::to_value(state(&s, false, true, None, None, Some(vd))).unwrap();
+        assert_eq!(v["settings"]["virtualDesktop"], false);
+        assert_eq!(v["virtualDesktopState"], serde_json::json!({"available": true, "shown": true, "size": "1376x1032@2", "hz": 120}));
     }
 
     #[test]
@@ -233,6 +277,10 @@ mod tests {
         assert!(accept(Settings::default(), &c).1.is_empty());
         let c: HostSettingsChange = serde_json::from_str(r#"{"token":11,"sendAudio":false}"#).unwrap();
         assert_eq!(accept(Settings::default(), &c), (Settings { send_audio: false, ..Settings::default() }, vec![]));
+        let c: HostSettingsChange = serde_json::from_str(r#"{"token":12,"virtualDesktop":true,"virtualDesktopApps":true}"#).unwrap();
+        let (s, refused) = accept(Settings::default(), &c);
+        assert!(s.virtual_desktop);
+        assert_eq!(refused.len(), 1);
     }
 
     #[test]
@@ -249,7 +297,7 @@ mod tests {
     fn saved_and_loaded() {
         let dir = std::env::temp_dir().join(format!("sill-settings-{}", uuid::Uuid::new_v4()));
         let p = dir.join("settings.json");
-        let s = Settings { max_fps: 60, bitrate: 40_000_000, capture_scale: 2.0, send_audio: false };
+        let s = Settings { max_fps: 60, bitrate: 40_000_000, capture_scale: 2.0, send_audio: false, virtual_desktop: true };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p), s);
         std::fs::write(&p, br#"{"maxFPS":60,"bitrate":40000000,"captureScale":2}"#).unwrap();

@@ -11,7 +11,7 @@
 
 use crate::protocol;
 use crate::input::{Action, CommandKey, Translator};
-use crate::server::{Apply, Control, Ended, HostWindow, InputCmd, Server, Source};
+use crate::server::{Apply, Control, Ended, HostWindow, InputCmd, Server, Source, VirtualSize, VIRTUAL_DESKTOP};
 use ashpd::desktop::remote_desktop::{DeviceType, KeyState, NotifyPointerAxisOptions, RemoteDesktop, SelectDevicesOptions, StartOptions};
 use ashpd::desktop::Session;
 use std::collections::HashMap;
@@ -42,6 +42,8 @@ struct PortalCast {
     fd: Option<OwnedFd>,
     node: u32,
     size: Option<(i32, i32)>,
+    /// The Virtual Desktop's pixels and rate: its stream takes the size the pipeline's caps fix.
+    mode: Option<VirtualSize>,
 }
 
 /// The size `pipewiresrc` hands over (the stream's own pixels), width << 32 | height: what the
@@ -284,6 +286,10 @@ fn run_pipeline(
     // nobody watches; it passes caps on, so opening it renegotiates nothing). The fd stays open in
     // `cast` for as long as the pipeline runs (pipewiresrc dups it).
     let memory = if shape.dmabuf { "keepalive-time=500 ! video/x-raw(memory:DMABuf)" } else { "always-copy=true keepalive-time=500 ! video/x-raw" };
+    let memory = match cast.mode {
+        Some(m) => format!("{memory},width={},height={},max-framerate={}/1", m.width, m.height, m.hz),
+        None => memory.to_string(),
+    };
     // The upload and colour conversion stay too (a new glupload would not take the running
     // DMA-BUF format): a new tail starts from plain RGBA in GL memory, or raw video.
     let head = if shape.gl {
@@ -388,7 +394,8 @@ fn run_pipeline(
     let mut alive_ask: Option<mpsc::Receiver<bool>> = None;
     let result = loop {
         match control.recv_timeout(Duration::from_millis(50)) {
-            Ok(Control::Start(s)) if s != source => {
+            // The Virtual Desktop's again: the device's size changed, and it is made anew.
+            Ok(Control::Start(s)) if s != source || s == Source::Window(VIRTUAL_DESKTOP) => {
                 *streaming = true;
                 break Ok(Outcome::Switch(s));
             }
@@ -865,7 +872,7 @@ async fn mutter_session(server: Server, input: Option<CommandKey>) -> Result<(Po
     let cursor = if SHOW_CURSOR.load(Ordering::Relaxed) { 1 } else { 0 };
     let rect = crate::mutter::monitors(&conn).await?.into_iter().find(|m| m.connector == connector).map(|m| m.rect);
     println!("Capture: GNOME's own screen-cast API, monitor {connector}{}.", if input.is_some() { ", with remote control" } else { "" });
-    let cast = PortalCast { fd: None, node: 0, size: rect.map(|r| (r.2, r.3)) };
+    let cast = PortalCast { fd: None, node: 0, size: rect.map(|r| (r.2, r.3)), mode: None };
     let shown: Shown = Arc::new(std::sync::Mutex::new(None));
     let input_tx = input.map(|command| {
         let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -878,8 +885,9 @@ async fn mutter_session(server: Server, input: Option<CommandKey>) -> Result<(Po
     tokio::spawn(hold_off_suspend(server.clone(), conn.clone()));
     // The extension is looked for until it runs: at login this service can start before GNOME
     // has loaded it (it then ran without windows until restarted).
-    tokio::spawn(with_extension(server, conn.clone(), connector.clone(), cursor, rect, rec_tx.clone()));
-    tokio::spawn(recorder(conn, connector, shown.clone(), None, cursor, rec_rx));
+    server.set_virtual_available();
+    tokio::spawn(with_extension(server.clone(), conn.clone(), connector.clone(), cursor, rect, rec_tx.clone()));
+    tokio::spawn(recorder(server, conn, connector, shown.clone(), None, cursor, rec_rx));
     Ok((cast, input_tx, rec_tx, shown))
 }
 
@@ -1010,8 +1018,8 @@ type Shown = Arc<std::sync::Mutex<Option<(Arc<crate::mutter::Session>, crate::mu
 /// Owns what is shown: a fresh session for every switch, the Desktop's too (Mutter starts no
 /// stream added to a session already running, and a new consumer of a running stream gets no
 /// first frame until something on it changes), the old one stopped once the new one runs.
-async fn recorder(conn: ashpd::zbus::Connection, connector: String, shown: Shown, mut shell: Option<crate::shell::Client>, cursor: u32, mut rx: UnboundedReceiver<RecReq>) {
-    let cast = |s: &crate::mutter::Stream| PortalCast { fd: None, node: s.node, size: s.size };
+async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: String, shown: Shown, mut shell: Option<crate::shell::Client>, cursor: u32, mut rx: UnboundedReceiver<RecReq>) {
+    let cast = |s: &crate::mutter::Stream, mode| PortalCast { fd: None, node: s.node, size: s.size, mode };
     // Windows Aa sized: each goes back once it no longer streams, by Sill for Mac's rule
     // (`restore.rs`, issue #57).
     let mut fitted: HashMap<u64, crate::restore::Record> = HashMap::new();
@@ -1161,7 +1169,9 @@ async fn recorder(conn: ashpd::zbus::Connection, connector: String, shown: Shown
                     Source::Window(id) => display(id),
                     Source::Desktop => None,
                 };
-                if let (Source::Window(id), Some(s), None) = (source, &shell, &monitor) {
+                let virtual_desktop = source == Source::Window(VIRTUAL_DESKTOP);
+                let mode = virtual_desktop.then(|| server.virtual_size());
+                if let (Source::Window(id), Some(s), None, false) = (source, &shell, &monitor, virtual_desktop) {
                     // Raised and focused, as Sill for Mac raises a picked window: keys go to it.
                     s.command("Activate", id).await;
                     *FRAME_INSETS.lock().unwrap() = s.geometry(id).await.map(|i| (id, i));
@@ -1174,6 +1184,7 @@ async fn recorder(conn: ashpd::zbus::Connection, connector: String, shown: Shown
                             let main = desktop_connector(&conn).await.unwrap_or_else(|_| connector.clone());
                             session.record(crate::mutter::Source::Monitor(&main), cursor).await
                         }
+                        (Source::Window(_), None) if virtual_desktop => session.record(crate::mutter::Source::Virtual, cursor).await,
                         (Source::Window(id), None) => session.record(crate::mutter::Source::Window(id), cursor).await,
                     };
                     match stream {
@@ -1186,9 +1197,14 @@ async fn recorder(conn: ashpd::zbus::Connection, connector: String, shown: Shown
                 }
                 .await;
                 match recorded {
-                    Ok((session, stream)) => {
+                    Ok((session, mut stream)) => {
+                        if let Some(m) = mode {
+                            // Its points: input and Standard go by them.
+                            stream.size = Some((m.width / 2, m.height / 2));
+                            tokio::spawn(scale_virtual(conn.clone(), m));
+                        }
                         // Too late (`record` gave up): kept, it would hold GNOME's indicator up.
-                        if reply.send(Ok(cast(&stream))).is_err() {
+                        if reply.send(Ok(cast(&stream, mode))).is_err() {
                             session.stop().await;
                             continue;
                         }
@@ -1219,6 +1235,23 @@ async fn recorder(conn: ashpd::zbus::Connection, connector: String, shown: Shown
             }
         }
     }
+}
+
+/// Mutter makes the Virtual Desktop's monitor (Meta-0…) once the pipeline takes its stream, at
+/// scale 1: it is set to 2, so its points are the device's. Found by its size at scale 1 (Mutter
+/// reuses the name of the one it replaces, which is at 2 and another size).
+async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize) {
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let monitors = crate::mutter::monitors(&conn).await.unwrap_or_default();
+        let Some(new) = monitors.into_iter().find(|x| x.connector.starts_with("Meta-") && (x.rect.2, x.rect.3) == (m.width, m.height)).map(|x| x.connector) else { continue };
+        match crate::mutter::set_scale(&conn, &new, 2.0).await {
+            Ok(()) => println!("Virtual Desktop: {new}, {}×{} pt at {} Hz.", m.width / 2, m.height / 2, m.hz),
+            Err(e) => println!("Virtual Desktop: {new} stays at scale 1 ({e:#})."),
+        }
+        return;
+    }
+    println!("Virtual Desktop: its monitor did not appear within 5 s.");
 }
 
 /// While a device is connected, this machine does not suspend by itself when idle (GNOME's
@@ -1454,7 +1487,9 @@ async fn watch_windows(server: Server, shell: crate::shell::Client, conn: ashpd:
             server.set_sound_pid(streamed, pid);
         }
         // The monitors, looked at on every change and every 2 s (one could be plugged in).
-        let monitors = crate::mutter::monitors(&conn).await.unwrap_or_default();
+        // The Virtual Desktop's own monitor is a stop of its own, never a display.
+        let mut monitors = crate::mutter::monitors(&conn).await.unwrap_or_default();
+        monitors.retain(|m| !m.connector.starts_with("Meta-"));
         if let Ok(main) = desktop_connector(&conn).await
             && main != desktop {
                 println!("Displays: the Desktop is {main} now (was {desktop}).");
@@ -1690,7 +1725,7 @@ async fn screencast_session() -> Result<(PortalCast, impl Send)> {
     let stream = streams.streams().first().ok_or_else(|| anyhow!("the portal returned no stream"))?;
     let (node, size) = (stream.pipe_wire_node_id(), stream.size());
     let fd = proxy.open_pipe_wire_remote(&session, Default::default()).await.context("OpenPipeWireRemote")?;
-    Ok((PortalCast { fd: Some(fd), node, size }, (proxy, session)))
+    Ok((PortalCast { fd: Some(fd), node, size, mode: None }, (proxy, session)))
 }
 
 /// The screen and remote control in one RemoteDesktop session: one dialog, kept with its own
@@ -1750,7 +1785,7 @@ async fn remote_session(command: CommandKey) -> Result<(PortalCast, UnboundedSen
     let (w, h) = size.map(|(w, h)| (w as f64, h as f64)).unwrap_or((1920.0, 1080.0));
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(run_input(InputSink::Portal { rd, session, node }, w, h, command, false, input_rx));
-    Ok((PortalCast { fd: Some(fd), node, size }, input_tx, sc))
+    Ok((PortalCast { fd: Some(fd), node, size, mode: None }, input_tx, sc))
 }
 
 /// Input events counted for the stats line.
@@ -1824,6 +1859,15 @@ async fn run_input(
     }
 }
 
+/// Positions are worked out in the captured picture's pixels; a virtual monitor's stream takes
+/// them in its points (its size), so they are scaled down to them.
+fn points_per_pixel(stream: &crate::mutter::Stream, captured: Option<(f64, f64)>) -> f64 {
+    match (stream.in_points, stream.size, captured) {
+        (true, Some((w, _)), Some((cw, _))) if cw > 0.0 => w as f64 / cw,
+        _ => 1.0,
+    }
+}
+
 async fn perform(sink: &InputSink, action: &Action) -> Result<()> {
     match sink {
         InputSink::Portal { rd, session, node } => {
@@ -1847,7 +1891,8 @@ async fn perform(sink: &InputSink, action: &Action) -> Result<()> {
             match *action {
                 Action::Motion { x, y } => {
                     let (ox, oy) = input_region().map(|r| (r.0, r.1)).unwrap_or((0.0, 0.0));
-                    session.motion_absolute(&stream, x + ox, y + oy).await
+                    let k = points_per_pixel(&stream, captured_size());
+                    session.motion_absolute(&stream, (x + ox) * k, (y + oy) * k).await
                 }
                 Action::RelMotion { dx, dy } => session.motion_relative(dx, dy).await,
                 Action::Button { button, pressed } => session.button(button, pressed).await,
@@ -1857,5 +1902,21 @@ async fn perform(sink: &InputSink, action: &Action) -> Result<()> {
                 Action::Keysym { sym, pressed } => session.keysym(sym as u32, pressed).await,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_virtual_monitor_takes_positions_in_points() {
+        let stream = |in_points| crate::mutter::Stream {
+            path: ashpd::zbus::zvariant::OwnedObjectPath::try_from("/s").unwrap(),
+            node: 1,
+            size: Some((1089, 800)),
+            in_points,
+        };
+        assert_eq!(super::points_per_pixel(&stream(true), Some((2178.0, 1600.0))), 0.5);
+        assert_eq!(super::points_per_pixel(&stream(false), Some((3840.0, 2160.0))), 1.0, "a monitor's are its pixels");
+        assert_eq!(super::points_per_pixel(&stream(true), None), 1.0, "no frame yet");
     }
 }

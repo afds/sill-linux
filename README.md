@@ -33,6 +33,10 @@ The Sill app on an iPad, streaming from Ubuntu with GNOME.
   the monitor ("Dell 27″ (DP-2)", with a monitor icon and a thumbnail); a tap streams that monitor, and input goes there. Desktop is the
   main monitor (`--monitor` picks another); with the app's 0.6.2, a tap on Desktop while it
   streams steps to the next monitor (left to right, round to the main one).
+- **A Virtual Desktop** (GNOME, the app's 0.7 and later): a monitor of the device's own, made at
+  its size and refresh rate (2× its points) after the real ones on the Desktop button, and made
+  again at the new size when the device turns. Off until turned on in the app's Settings; it goes
+  with the stream (Mutter's virtual monitor, the windows on it moving back). Not with `--portal`.
 - **This machine's pointer** shown on the device while the local mouse moves it, in its current
   shape.
 - **Three-finger gestures** on the app's trackpad work as GNOME's own: swipe up for Activities and
@@ -49,7 +53,8 @@ The Sill app on an iPad, streaming from Ubuntu with GNOME.
   It needs `libfdk-aac2` (Ubuntu's universe; PipeWire's Bluetooth support installs it on most
   desktops); without it there is no sound. `--no-audio` sends none.
 
-Not supported: a virtual display.
+Not supported: a virtual display for single windows (the Mac's stage), and opening apps on the
+Virtual Desktop.
 
 ## Requirements
 

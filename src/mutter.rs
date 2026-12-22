@@ -103,6 +103,38 @@ pub async fn monitors(conn: &zbus::Connection) -> Result<Vec<Monitor>> {
     Ok(out)
 }
 
+/// Sets one monitor's scale, every other monitor kept as it is, for this session only (Mutter's
+/// temporary method: nothing saved to monitors.xml). For the virtual monitor, made at scale 1.
+// shortcut: positions are kept, so a monitor right of or below this one would no longer touch it;
+// Mutter places the virtual monitor last (rightmost), where that cannot happen.
+pub async fn set_scale(conn: &zbus::Connection, connector: &str, scale: f64) -> Result<()> {
+    type Mode = (String, i32, i32, f64, f64, Vec<f64>, HashMap<String, OwnedValue>);
+    type MonitorInfo = ((String, String, String, String), Vec<Mode>, HashMap<String, OwnedValue>);
+    type Logical = (i32, i32, f64, u32, bool, Vec<(String, String, String, String)>, HashMap<String, OwnedValue>);
+    const DC: &str = "org.gnome.Mutter.DisplayConfig";
+    let reply = conn.call_method(Some(DC), "/org/gnome/Mutter/DisplayConfig", Some(DC), "GetCurrentState", &()).await?;
+    let (serial, monitors, logical, _): (u32, Vec<MonitorInfo>, Vec<Logical>, HashMap<String, OwnedValue>) = reply.body().deserialize()?;
+    let current_mode = |c: &str| {
+        let m = monitors.iter().find(|m| m.0 .0 == c)?;
+        m.1.iter().find(|mode| mode.6.get("is-current").and_then(|v| bool::try_from(v.clone()).ok()).unwrap_or(false)).map(|mode| mode.0.clone())
+    };
+    let mut config = Vec::new();
+    for l in &logical {
+        let mut specs = Vec::new();
+        for spec in &l.5 {
+            let mode = current_mode(&spec.0).ok_or_else(|| anyhow!("{} has no current mode", spec.0))?;
+            specs.push((spec.0.clone(), mode, HashMap::<String, Value>::new()));
+        }
+        let s = if l.5.iter().any(|spec| spec.0 == connector) { scale } else { l.2 };
+        config.push((l.0, l.1, s, l.3, l.4, specs));
+    }
+    // 1: temporary.
+    conn.call_method(Some(DC), "/org/gnome/Mutter/DisplayConfig", Some(DC), "ApplyMonitorsConfig", &(serial, 1u32, config, HashMap::<String, Value>::new()))
+        .await
+        .context("DisplayConfig.ApplyMonitorsConfig")?;
+    Ok(())
+}
+
 /// The Desktop's stops, in the button's order (Sill's `DesktopDisplays.candidates`): left to
 /// right, then top to bottom, turned to start at `main`; mirrored monitors (one place) once.
 pub fn desktop_stops(monitors: &[Monitor], main: &str) -> Vec<Monitor> {
@@ -158,6 +190,9 @@ pub struct Stream {
     pub path: OwnedObjectPath,
     pub node: u32,
     pub size: Option<(i32, i32)>,
+    /// A virtual monitor's: Mutter takes absolute positions on it in its points (a monitor's in its
+    /// pixels), as `meta_screen_cast_virtual_stream_transform_position` adds no scale.
+    pub in_points: bool,
 }
 
 impl Session {
@@ -194,6 +229,7 @@ impl Session {
         let mut added = zbus::MessageStream::for_match_rule(rule, &self.conn, Some(16)).await?;
         let mut props: HashMap<&str, Value> = HashMap::new();
         props.insert("cursor-mode", Value::from(cursor));
+        let in_points = matches!(source, Source::Virtual);
         let reply = match source {
             Source::Monitor(connector) => {
                 self.conn.call_method(Some(SC), self.sc.as_ref(), Some(SC_SESSION), "RecordMonitor", &(connector, props)).await
@@ -202,6 +238,8 @@ impl Session {
                 props.insert("window-id", Value::from(id));
                 self.conn.call_method(Some(SC), self.sc.as_ref(), Some(SC_SESSION), "RecordWindow", &(props,)).await
             }
+            // A monitor of its own, at the size the consumer's caps fix.
+            Source::Virtual => self.conn.call_method(Some(SC), self.sc.as_ref(), Some(SC_SESSION), "RecordVirtual", &(props,)).await,
         }
         .context("ScreenCast record")?;
         let path: OwnedObjectPath = reply.body().deserialize()?;
@@ -226,7 +264,7 @@ impl Session {
         let stream = zbus::Proxy::new(&self.conn, SC, path.clone(), SC_STREAM).await?;
         let params: HashMap<String, OwnedValue> = stream.get_property("Parameters").await.unwrap_or_default();
         let size = params.get("size").and_then(|v| <(i32, i32)>::try_from(v.clone()).ok());
-        Ok(Stream { path, node, size })
+        Ok(Stream { path, node, size, in_points })
     }
 
     /// Stops one recorded stream (a window that is no longer streamed).
@@ -274,6 +312,8 @@ impl Session {
 pub enum Source<'a> {
     Monitor(&'a str),
     Window(u64),
+    /// A virtual monitor (Mutter makes it, and removes it with the stream).
+    Virtual,
 }
 
 /// For `bail!` users that want a plain error.

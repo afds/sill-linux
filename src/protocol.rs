@@ -234,6 +234,9 @@ pub struct WindowList {
     pub desktop_display: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop_display_names: Option<Vec<String>>,
+    /// Which of the stops, from 1, is the Virtual Desktop (the last), with `desktop_displays` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desktop_virtual: Option<i64>,
     /// 1: a device's `ClientStats.recording` is shown here (a notification and the log).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recordings: Option<i64>,
@@ -247,6 +250,15 @@ pub struct Viewport {
     pub height: f64,
     pub scale: Option<f64>,
     pub fps: Option<i64>,
+    /// The room the picture has with Sill's controls hidden (`ViewportRoom`); its sides are bounded too.
+    pub room: Option<Room>,
+}
+
+/// `ViewportRoom`.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+pub struct Room {
+    pub width: f64,
+    pub height: f64,
 }
 
 impl Viewport {
@@ -259,6 +271,10 @@ impl Viewport {
         if !(1.0..=16384.0).contains(&self.width) { why.push(format!("width {} (1 to 16384 points)", n(self.width))); }
         if !(1.0..=16384.0).contains(&self.height) { why.push(format!("height {} (1 to 16384 points)", n(self.height))); }
         if let Some(s) = self.scale.filter(|s| !(0.25..=4.0).contains(s)) { why.push(format!("scale {} (0.25 to 4)", n(s))); }
+        if let Some(r) = self.room {
+            if !(1.0..=16384.0).contains(&r.width) { why.push(format!("room width {} (1 to 16384 points)", n(r.width))); }
+            if !(1.0..=16384.0).contains(&r.height) { why.push(format!("room height {} (1 to 16384 points)", n(r.height))); }
+        }
         (!why.is_empty()).then(|| why.join(", "))
     }
 }
@@ -297,12 +313,14 @@ pub struct Hello {
 mod tests {
     #[test]
     fn viewport_bounds() {
-        let v = |width, height, scale| super::Viewport { width, height, scale, fps: None };
+        let v = |width, height, scale| super::Viewport { width, height, scale, fps: None, room: None };
         assert_eq!(v(1376.0, 1032.0, Some(1.5)).refusal(), None);
         assert_eq!(v(1.0, 16384.0, None).refusal(), None);
         let r = v(1e300, 900.0, Some(1e-300)).refusal().unwrap();
         assert_eq!(r, "width 1e300 (1 to 16384 points), scale 1e-300 (0.25 to 4)");
         assert!(v(f64::NAN, 900.0, None).refusal().is_some());
+        let roomy = super::Viewport { room: Some(super::Room { width: 0.0, height: 744.0 }), ..v(1133.0, 744.0, None) };
+        assert_eq!(roomy.refusal().unwrap(), "room width 0 (1 to 16384 points)");
         assert!(v(900.0, 0.5, Some(0.25)).refusal().unwrap().starts_with("height"));
     }
 
@@ -377,6 +395,7 @@ mod tests {
             desktop_displays: None,
             desktop_display: None,
             desktop_display_names: None,
+            desktop_virtual: None,
             recordings: None,
         };
         let v: serde_json::Value = serde_json::to_value(&l).unwrap();
