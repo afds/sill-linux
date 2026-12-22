@@ -2243,15 +2243,20 @@ const SCROLL_SPEED: f64 = 0.75;
 /// (points): a monitor or window at scale 2 would scroll twice the finger's way. `window`: a
 /// window stream's buffer width in points now (its size when the stream began is out of date once
 /// Aa resizes it).
-fn scroll_scale(stream: &crate::mutter::Stream, captured: Option<(f64, f64)>, placed: Option<(i32, i32, i32, i32)>, window: Option<i32>) -> f64 {
+/// None when it cannot be told yet (no frame of a new stream): the last one then.
+fn scroll_scale(stream: &crate::mutter::Stream, captured: Option<(f64, f64)>, placed: Option<(i32, i32, i32, i32)>, window: Option<i32>) -> Option<f64> {
     if stream.in_points {
-        return points_per_pixel(stream, captured, placed);
+        return Some(points_per_pixel(stream, captured, placed));
     }
     match (window.or(stream.size.map(|s| s.0)), captured) {
-        (Some(w), Some((cw, _))) if w > 0 && cw > 0.0 => w as f64 / cw,
-        _ => 1.0,
+        (Some(w), Some((cw, _))) if w > 0 && cw > 0.0 => Some(w as f64 / cw),
+        (None, Some(_)) => Some(1.0),
+        _ => None,
     }
 }
+
+/// The last scroll factor told (f64 bits): one at a new stream's start, before its first frame.
+static LAST_SCROLL_SCALE: AtomicU64 = AtomicU64::new(0x3FF0_0000_0000_0000); // 1.0
 
 async fn perform(sink: &InputSink, action: &Action) -> Result<()> {
     match sink {
@@ -2286,7 +2291,13 @@ async fn perform(sink: &InputSink, action: &Action) -> Result<()> {
                 Action::Button { button, pressed } => session.button(button, pressed).await,
                 Action::Axis { dx, dy } => {
                     let window = stream.window.and_then(|id| FRAME_INSETS.lock().unwrap().filter(|(w, _)| *w == id).map(|(_, i)| i.width));
-                    let k = scroll_scale(&stream, captured_size(), *VIRTUAL_RECT.lock().unwrap(), window) * SCROLL_SPEED;
+                    let k = match scroll_scale(&stream, captured_size(), *VIRTUAL_RECT.lock().unwrap(), window) {
+                        Some(k) => {
+                            LAST_SCROLL_SCALE.store(k.to_bits(), Ordering::Relaxed);
+                            k
+                        }
+                        None => f64::from_bits(LAST_SCROLL_SCALE.load(Ordering::Relaxed)),
+                    } * SCROLL_SPEED;
                     session.axis(dx * k, dy * k, AXIS_SOURCE_FINGER).await
                 }
                 Action::AxisStop => session.axis(0.0, 0.0, AXIS_SOURCE_FINGER | AXIS_FINISH).await,
@@ -2355,14 +2366,14 @@ mod tests {
             in_points,
         };
         // A monitor at scale 2: 1920×1080 pt, captured at 3840×2160 px: half.
-        assert_eq!(super::scroll_scale(&stream(false, Some((1920, 1080)), None), Some((3840.0, 2160.0)), None, None), 0.5);
+        assert_eq!(super::scroll_scale(&stream(false, Some((1920, 1080)), None), Some((3840.0, 2160.0)), None, None), Some(0.5));
         // The Virtual Desktop placed at scale 2.
-        assert_eq!(super::scroll_scale(&stream(true, Some((1089, 800)), Some((2178, 1600))), Some((2178.0, 1600.0)), Some((0, 0, 1089, 800)), None), 0.5);
-        // A stream that says no size, or no frame yet: as it is.
-        assert_eq!(super::scroll_scale(&stream(false, None, None), Some((3840.0, 2160.0)), None, None), 1.0);
-        assert_eq!(super::scroll_scale(&stream(false, Some((1920, 1080)), None), None, None, None), 1.0);
+        assert_eq!(super::scroll_scale(&stream(true, Some((1089, 800)), Some((2178, 1600))), Some((2178.0, 1600.0)), Some((0, 0, 1089, 800)), None), Some(0.5));
+        // A stream that says no size: as it is; no frame yet: not known (the last one is used).
+        assert_eq!(super::scroll_scale(&stream(false, None, None), Some((3840.0, 2160.0)), None, None), Some(1.0));
+        assert_eq!(super::scroll_scale(&stream(false, Some((1920, 1080)), None), None, None, None), None);
         // A window picked at 1920 pt, then fitted by Aa to 800 pt (1600 px): its width now counts.
-        assert_eq!(super::scroll_scale(&stream(false, Some((1920, 1080)), None), Some((1600.0, 1200.0)), None, Some(800)), 0.5);
+        assert_eq!(super::scroll_scale(&stream(false, Some((1920, 1080)), None), Some((1600.0, 1200.0)), None, Some(800)), Some(0.5));
     }
 
     #[test]
