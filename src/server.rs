@@ -287,6 +287,9 @@ struct State {
     stage_available: bool,
     /// A window (Mutter's id) the capture side could not stage: it streams plain until picked anew.
     stage_failed: Option<u64>,
+    /// A staged window that took a bigger size than its monitor (an app's minimum), in points: its
+    /// monitor is made at least that big from then on, until another source is picked.
+    stage_min: Option<(u64, (i32, i32))>,
     /// The stop the Desktop shows, or comes back to while a window streams.
     stop: usize,
     /// Who moves this machine's pointer (kind 26).
@@ -348,6 +351,7 @@ impl Server {
                 stage_made: None,
                 stage_available: false,
                 stage_failed: None,
+                stage_min: None,
                 stop: 0,
             })),
             control,
@@ -479,7 +483,7 @@ impl Server {
             }
             if was_staged && Self::staged(&st)
                 && let (Some(v), Some(m)) = (st.viewport.clone(), Self::active_mutter_id(&st)) {
-                let size = VirtualSize::window(&v, st.settings.max_fps);
+                let size = Self::stage_size_of(&st, &v);
                 if st.stage_made.is_some_and(|made| made != size) {
                     st.stage_made = Some(size);
                     let _ = self.control.send(Control::Remake(Source::Window(m)));
@@ -822,7 +826,7 @@ impl Server {
                         // A staged window follows Aa and the device's turns the same way.
                         if Self::staged(&st)
                             && let Some(m) = Self::active_mutter_id(&st) {
-                            let size = VirtualSize::window(&v, st.settings.max_fps);
+                            let size = Self::stage_size_of(&st, &v);
                             if !was_staged || st.stage_made.is_some_and(|made| made != size) {
                                 println!("Virtual Display: {}×{} pt now, for client {id}.", size.width / 2, size.height / 2);
                                 st.stage_made = Some(size);
@@ -942,6 +946,7 @@ impl Server {
         }
         st.active = chosen;
         st.stage_failed = None;
+        st.stage_min = None;
         let control = match chosen {
             StreamSource::None => {
                 println!("Streaming: nothing");
@@ -1152,12 +1157,41 @@ impl Server {
         if !Self::staged(&st) || Self::active_mutter_id(&st) != Some(mutter_id) {
             return None;
         }
-        let size = VirtualSize::window(st.viewport.as_ref()?, st.settings.max_fps);
+        let size = Self::stage_size_of(&st, st.viewport.as_ref()?);
         st.stage_made = Some(size);
         Some(size)
     }
 
     /// The capture side could not stage this window: it is recorded again as a plain window.
+    /// The staged window's monitor: its Aa size, grown to the window's minimum once it showed one.
+    fn stage_size_of(st: &State, v: &Viewport) -> VirtualSize {
+        let mut size = VirtualSize::window(v, st.settings.max_fps);
+        if let Some((id, (w, h))) = st.stage_min
+            && Self::active_mutter_id(st) == Some(id) {
+            size.width = size.width.max(w.min(4096) * 2);
+            size.height = size.height.max(h.min(4096) * 2);
+        }
+        size
+    }
+
+    /// The staged window `mutter_id` took `size` (points), bigger than its monitor (Sill for Mac
+    /// grows its display once the same way): made again at least that big, so all of it shows.
+    pub fn stage_grew(&self, mutter_id: u64, size: (i32, i32)) {
+        let mut st = self.state.lock().unwrap();
+        // Once (as Sill): an app that takes more than it is given every time is not chased.
+        if Self::active_mutter_id(&st) != Some(mutter_id) || !Self::staged(&st) || st.stage_min.is_some_and(|(id, _)| id == mutter_id) {
+            return;
+        }
+        st.stage_min = Some((mutter_id, size));
+        let Some(v) = st.viewport.clone() else { return };
+        let grown = Self::stage_size_of(&st, &v);
+        if st.stage_made != Some(grown) {
+            println!("Virtual Display: window {mutter_id} keeps {}×{} pt at least; its monitor made {}×{} pt.", size.0, size.1, grown.width / 2, grown.height / 2);
+            st.stage_made = Some(grown);
+            let _ = self.control.send(Control::Remake(Source::Window(mutter_id)));
+        }
+    }
+
     /// `remake`: it streams from a virtual monitor (recorded again as itself); false when it was
     /// refused before (a full-screen window), recorded as itself already.
     pub fn stage_failed(&self, mutter_id: u64, remake: bool) {
@@ -2040,6 +2074,28 @@ mod tests {
         pick(&mut s, br#"{"window":{"_0":1}}"#);
         thread::sleep(Duration::from_millis(200));
         assert!(server.stage_size(77).is_some());
+    }
+
+    #[test]
+    fn a_window_bigger_than_its_stage_gets_a_monitor_it_fits() {
+        let (server, crx, mut s) = staging();
+        s.write_all(&protocol::message(kind::SELECT_SOURCE, 0.0, false, br#"{"window":{"_0":1}}"#)).unwrap();
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
+        assert_eq!(server.stage_size(77).map(|v| (v.width / 2, v.height / 2)), Some((1511, 992)));
+        // Calibre keeps 1600 pt wide at least: made again at that width, the height as it was.
+        server.stage_grew(77, (1600, 900));
+        assert_eq!(next_control(&crx, Duration::from_secs(2)), Some(Control::Remake(Source::Window(77))));
+        assert_eq!(server.stage_size(77).map(|v| (v.width / 2, v.height / 2)), Some((1600, 992)));
+        server.stage_grew(77, (1700, 900));
+        assert_eq!(next_control(&crx, Duration::from_millis(300)), None, "grown once only");
+        // The same viewport again: no remake (the minimum is kept).
+        s.write_all(&protocol::message(kind::VIEWPORT, 0.0, false, br#"{"width":1133,"height":744,"scale":0.75}"#)).unwrap();
+        assert_eq!(next_control(&crx, Duration::from_millis(300)), None);
+        // Another window picked: its minimum is forgotten.
+        s.write_all(&protocol::message(kind::SELECT_SOURCE, 0.0, false, br#"{"desktop":{}}"#)).unwrap();
+        s.write_all(&protocol::message(kind::SELECT_SOURCE, 0.0, false, br#"{"window":{"_0":1}}"#)).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(server.stage_size(77).map(|v| (v.width / 2, v.height / 2)), Some((1511, 992)));
     }
 
     #[test]

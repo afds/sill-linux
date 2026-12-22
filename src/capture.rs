@@ -1022,9 +1022,9 @@ enum RecReq {
     StagingDone(u64),
 }
 
-/// What a staging changed (the window's way back, once anything moved) and how it went: Err(None)
-/// when it was cancelled.
-type Staged = (u64, Option<crate::restore::Record>, std::result::Result<(), Option<&'static str>>);
+/// What a staging changed (the window's way back, once anything moved) and how it went: Ok with the
+/// size the window took when bigger than its monitor (an app's minimum), Err(None) when cancelled.
+type Staged = (u64, Option<crate::restore::Record>, std::result::Result<Option<(i32, i32)>, Option<&'static str>>);
 
 /// An app launched from a device, and when: its first window listed within `LAUNCH_WAIT` is picked.
 static PENDING_LAUNCH: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
@@ -1090,7 +1090,12 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
             fitted.insert(id, r);
         }
         match result {
-            Ok(()) => *staged = Some(id),
+            Ok(bigger) => {
+                *staged = Some(id);
+                if let Some(size) = bigger {
+                    server.stage_grew(id, size);
+                }
+            }
             Err(None) => {}
             Err(Some(why)) => {
                 println!("Virtual Display: window {id} streams as it is ({why}).");
@@ -1450,7 +1455,7 @@ async fn stage_window(
     before_virtual: Vec<crate::mutter::Monitor>,
     place_path: Option<std::path::PathBuf>,
     cancel: &std::sync::atomic::AtomicBool,
-) -> (Option<crate::restore::Record>, std::result::Result<(), Option<&'static str>>) {
+) -> (Option<crate::restore::Record>, std::result::Result<Option<(i32, i32)>, Option<&'static str>>) {
     let (before, fullscreen) = before;
     if fullscreen {
         return (None, Err(Some("it is full screen")));
@@ -1488,7 +1493,8 @@ async fn stage_window(
     }
     let after = settled_frame(s, id, now).await;
     println!("Virtual Display: window {id} on its own monitor, {}×{} pt (asked {w}×{h}).", after.2, after.3);
-    (Some(crate::restore::fitted(prior, before, after, (w, h))), Ok(()))
+    let bigger = (after.2 > w + 2 || after.3 > h + 2).then_some((after.2.max(w), after.3.max(h)));
+    (Some(crate::restore::fitted(prior, before, after, (w, h))), Ok(bigger))
 }
 
 /// While a device is connected, this machine does not suspend by itself when idle (GNOME's
