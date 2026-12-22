@@ -29,6 +29,10 @@ The Sill app on an iPad, streaming from Ubuntu with GNOME.
   - All Apps, with icons, to start an app;
   - Aa sizes the window to the device's panel, and it goes back when it stops streaming or Aa is
     set to Off.
+  - **Virtual Display** (the app's Settings, off by default): the window streams from a monitor of
+    its own instead, at its Aa size (Off: the panel's), so it leaves your screens and is never cut
+    short by them; it comes back where it was when it stops streaming. Needs the extension's
+    version 10 (`--install-extension`, then log out and in).
 - **More than one monitor:** Desktop is the main monitor (`--monitor` picks another); a tap on
   Desktop while it streams steps to the next monitor (left to right, round to the main one), and
   input goes there. This needs the app's 0.6.2 or later: an older app reaches only the main one.
@@ -52,8 +56,7 @@ The Sill app on an iPad, streaming from Ubuntu with GNOME.
   It needs `libfdk-aac2` (Ubuntu's universe; PipeWire's Bluetooth support installs it on most
   desktops); without it there is no sound. `--no-audio` sends none.
 
-Not supported: a virtual display for single windows (the Mac's stage), and opening apps on the
-Virtual Desktop.
+Not supported: opening apps on the Virtual Desktop.
 
 ## Requirements
 

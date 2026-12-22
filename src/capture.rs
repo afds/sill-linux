@@ -124,7 +124,7 @@ pub fn run(server: &Server, control: Receiver<Control>, input: Option<CommandKey
             announced = Some(dmabuf);
         }
         // Standard is the monitor's logical size; a window streams at its own size.
-        let logical = if source == Source::Desktop || is_display(source) { cast.size } else { None };
+        let logical = if source == Source::Desktop || is_display(source) || cast.mode.is_some() { cast.size } else { None };
         let shape = TailShape { gl, dmabuf, formats, encoder: encoder_desc.clone(), logical, crop: None };
         let switch_to = match run_pipeline(server, &control, &cast, &shape, &mut apply, &mut streaming, source, recorder.as_ref())? {
             Outcome::Ended => break,
@@ -278,7 +278,8 @@ fn run_pipeline(
 ) -> Result<Outcome> {
     let mut shape = shape.clone();
     let shape = &mut shape;
-    let window = source != Source::Desktop && !is_display(source);
+    // A staged window (`mode`) streams as a monitor: its monitor is the window.
+    let window = source != Source::Desktop && !is_display(source) && cast.mode.is_none();
     CROP.store(0, Ordering::Relaxed);
     CAPTURED_SIZE.store(0, Ordering::Relaxed);
     *INPUT_REGION.lock().unwrap() = None;
@@ -916,6 +917,8 @@ async fn with_extension(server: Server, conn: ashpd::zbus::Connection, connector
     let s = &s;
     println!("Windows: from the sill-linux GNOME Shell extension.");
     let running = s.version().await.unwrap_or(1);
+    // Version 10 moves a window onto another monitor (MoveResize): a staged window's.
+    server.set_stage_available(running >= 10);
     if running < EXTENSION_VERSION {
         println!(
             "The GNOME Shell extension running is older (version {running}, this host has {EXTENSION_VERSION}): \
@@ -973,7 +976,7 @@ fn is_display(source: Source) -> bool {
 }
 
 /// The extension's interface version this host is built with (gnome-extension/extension.js).
-const EXTENSION_VERSION: u32 = 9;
+const EXTENSION_VERSION: u32 = 10;
 /// The bus name the extension answers (its `HOST_NAME`).
 const HOST_NAME: &str = "org.sill_linux.Host";
 
@@ -1023,6 +1026,8 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
     let mut fitted: HashMap<u64, crate::restore::Record> = HashMap::new();
     // The windows a spread minimized, which the next pinch or spread brings back.
     let mut shown_desktop: Option<Vec<u64>> = None;
+    // The window staged on a monitor of its own (Virtual Display), if one is.
+    let mut staged: Option<u64> = None;
     async fn restore(shell: &Option<crate::shell::Client>, fitted: &mut HashMap<u64, crate::restore::Record>, keep: Option<u64>) {
         use crate::restore::Decision;
         let Some(s) = shell else { return };
@@ -1114,21 +1119,7 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                             s.set_maximized(id, false).await;
                         }
                         if s.move_resize(id, before.x, before.y, w, h).await {
-                            // Read back once the app (it may keep a minimum size) and GNOME (it may
-                            // move the window to keep it on screen) have taken it: the frame's first
-                            // change, then 100 ms; 1 s at most.
-                            let rect = |f: crate::shell::Frame| (f.x, f.y, f.width, f.height);
-                            let start = Instant::now();
-                            let mut after = rect(before);
-                            while start.elapsed() < Duration::from_secs(1) {
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                                after = s.frame_state(id).await.map(|(f, _)| rect(f)).unwrap_or(after);
-                                if after != rect(before) {
-                                    tokio::time::sleep(Duration::from_millis(100)).await;
-                                    after = s.frame_state(id).await.map(|(f, _)| rect(f)).unwrap_or(after);
-                                    break;
-                                }
-                            }
+                            let after = settled_frame(s, id, before).await;
                             println!("Resized window {id} to {}×{} for the device (Aa), from {}×{}.", after.2, after.3, before.width, before.height);
                             fitted.insert(id, crate::restore::fitted(fitted.get(&id).copied(), before, after, (w, h)));
                         }
@@ -1158,17 +1149,29 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                 let _ = reply.send(alive);
             }
             RecReq::Record(source, reply) => {
-                let keep = match source {
-                    Source::Window(id) => Some(id),
-                    Source::Desktop => None,
-                };
-                restore(&shell, &mut fitted, keep).await;
                 let monitor = match source {
                     Source::Window(id) => display(id),
                     Source::Desktop => None,
                 };
                 let virtual_desktop = source == Source::Window(VIRTUAL_DESKTOP);
-                let mode = virtual_desktop.then(|| server.virtual_size());
+                // A window staged (Virtual Display): where it is now, read before its old monitor
+                // can go (Mutter would move it, which restoring takes for the person's move).
+                let stage = match (source, &shell, &monitor) {
+                    (Source::Window(id), Some(s), None) if !virtual_desktop => match server.stage_size() {
+                        Some(m) => s.frame_state(id).await.map(|f| (id, m, f)),
+                        None => None,
+                    },
+                    _ => None,
+                };
+                // A window staged before and plain now goes back first, as one no longer streamed.
+                let keep = match source {
+                    Source::Window(id) if staged == Some(id) && stage.is_none() => None,
+                    Source::Window(id) => Some(id),
+                    Source::Desktop => None,
+                };
+                restore(&shell, &mut fitted, keep).await;
+                staged = None;
+                let mode = if virtual_desktop { Some(server.virtual_size()) } else { stage.map(|(_, m, _)| m) };
                 if let (Source::Window(id), Some(s), None, false) = (source, &shell, &monitor, virtual_desktop) {
                     // Raised and focused, as Sill for Mac raises a picked window: keys go to it.
                     s.command("Activate", id).await;
@@ -1182,7 +1185,7 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                             let main = desktop_connector(&conn).await.unwrap_or_else(|_| connector.clone());
                             session.record(crate::mutter::Source::Monitor(&main), cursor).await
                         }
-                        (Source::Window(_), None) if virtual_desktop => session.record(crate::mutter::Source::Virtual, cursor).await,
+                        (Source::Window(_), None) if mode.is_some() => session.record(crate::mutter::Source::Virtual, cursor).await,
                         (Source::Window(id), None) => session.record(crate::mutter::Source::Window(id), cursor).await,
                     };
                     match stream {
@@ -1199,7 +1202,9 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                         if let Some(m) = mode {
                             // Its points: input and Standard go by them.
                             stream.size = Some((m.width / 2, m.height / 2));
-                            tokio::spawn(scale_virtual(conn.clone(), m));
+                            if virtual_desktop {
+                                tokio::spawn(scale_virtual(conn.clone(), m));
+                            }
                         }
                         // Too late (`record` gave up): kept, it would hold GNOME's indicator up.
                         if reply.send(Ok(cast(&stream, mode))).is_err() {
@@ -1209,6 +1214,15 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
                         let old = shown.lock().unwrap().replace((Arc::new(session), stream));
                         if let Some((session, _)) = old {
                             session.stop().await;
+                        }
+                        if let (Some((id, m, before)), Some(s)) = (stage, &shell) {
+                            match stage_window(&conn, s, id, m, before, &mut fitted).await {
+                                Ok(()) => staged = Some(id),
+                                Err(why) => {
+                                    println!("Virtual Display: window {id} streams as it is ({why}).");
+                                    server.stage_failed(id);
+                                }
+                            }
                         }
                     }
                     Err(e) => {
@@ -1235,21 +1249,76 @@ async fn recorder(server: Server, conn: ashpd::zbus::Connection, connector: Stri
     }
 }
 
-/// Mutter makes the Virtual Desktop's monitor (Meta-0…) once the pipeline takes its stream, at
-/// scale 1: it is set to 2, so its points are the device's. Found by its size at scale 1 (Mutter
-/// reuses the name of the one it replaces, which is at 2 and another size).
-async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize) {
+/// Mutter makes a virtual monitor (Meta-0…) once the pipeline takes its stream, at scale 1: it is
+/// set to 2, so its points are the device's. Found by its size at scale 1 (Mutter reuses the name
+/// of the one it replaces, which is at 2 and another size). Its origin; None after 5 s.
+async fn scale_virtual(conn: ashpd::zbus::Connection, m: VirtualSize) -> Option<(i32, i32)> {
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let monitors = crate::mutter::monitors(&conn).await.unwrap_or_default();
-        let Some(new) = monitors.into_iter().find(|x| x.connector.starts_with("Meta-") && (x.rect.2, x.rect.3) == (m.width, m.height)).map(|x| x.connector) else { continue };
-        match crate::mutter::set_scale(&conn, &new, 2.0).await {
-            Ok(()) => println!("Virtual Desktop: {new}, {}×{} pt at {} Hz.", m.width / 2, m.height / 2, m.hz),
-            Err(e) => println!("Virtual Desktop: {new} stays at scale 1 ({e:#})."),
+        let Some(new) = monitors.into_iter().find(|x| x.connector.starts_with("Meta-") && (x.rect.2, x.rect.3) == (m.width, m.height)) else { continue };
+        match crate::mutter::set_scale(&conn, &new.connector, 2.0).await {
+            Ok(()) => println!("Virtual monitor: {}, {}×{} pt at {} Hz.", new.connector, m.width / 2, m.height / 2, m.hz),
+            Err(e) => println!("Virtual monitor: {} stays at scale 1 ({e:#}).", new.connector),
         }
-        return;
+        return Some((new.rect.0, new.rect.1));
     }
-    println!("Virtual Desktop: its monitor did not appear within 5 s.");
+    println!("Virtual monitor: it did not appear within 5 s.");
+    None
+}
+
+/// A window's frame once the app (it may keep a minimum size) and GNOME (it may move it to keep it
+/// on screen) have taken a move or resize: the frame's first change, then 100 ms; 1 s at most.
+async fn settled_frame(s: &crate::shell::Client, id: u64, before: crate::shell::Frame) -> crate::restore::Rect {
+    let rect = |f: crate::shell::Frame| (f.x, f.y, f.width, f.height);
+    let start = Instant::now();
+    let mut after = rect(before);
+    while start.elapsed() < Duration::from_secs(1) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        after = s.frame_state(id).await.map(|(f, _)| rect(f)).unwrap_or(after);
+        if after != rect(before) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            return s.frame_state(id).await.map(|(f, _)| rect(f)).unwrap_or(after);
+        }
+    }
+    after
+}
+
+/// Virtual Display: the window onto its monitor (once there), filling it, unmaximized; recorded as
+/// Aa's fits are, so it goes back where it was (`before`) when it stops streaming there.
+async fn stage_window(
+    conn: &ashpd::zbus::Connection,
+    s: &crate::shell::Client,
+    id: u64,
+    m: VirtualSize,
+    before: (crate::shell::Frame, bool),
+    fitted: &mut HashMap<u64, crate::restore::Record>,
+) -> std::result::Result<(), &'static str> {
+    let (before, fullscreen) = before;
+    if fullscreen {
+        return Err("it is full screen");
+    }
+    let (x, y) = scale_virtual(conn.clone(), m).await.ok_or("its monitor did not appear within 5 s")?;
+    let (w, h) = (m.width / 2, m.height / 2);
+    // Each step once the one before has landed: an unmaximize lands after a move made at once, and
+    // GNOME holds a size to the monitor the window is on, so it moves there first, then is sized.
+    let rect = |r: crate::restore::Rect| crate::shell::Frame { x: r.0, y: r.1, width: r.2, height: r.3, maximized: false };
+    let mut now = before;
+    if before.maximized {
+        s.set_maximized(id, false).await;
+        now = rect(settled_frame(s, id, before).await);
+    }
+    if !s.move_resize(id, x, y, now.width, now.height).await {
+        return Err("the extension did not move it");
+    }
+    now = rect(settled_frame(s, id, now).await);
+    if !s.move_resize(id, x, y, w, h).await {
+        return Err("the extension did not size it");
+    }
+    let after = settled_frame(s, id, now).await;
+    println!("Virtual Display: window {id} on its own monitor, {}×{} pt (asked {w}×{h}).", after.2, after.3);
+    fitted.insert(id, crate::restore::fitted(fitted.get(&id).copied(), before, after, (w, h)));
+    Ok(())
 }
 
 /// While a device is connected, this machine does not suspend by itself when idle (GNOME's
