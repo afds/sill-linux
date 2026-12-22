@@ -518,6 +518,7 @@ impl Server {
             desktop_displays: (st.stops.len() >= 2).then_some(st.stops.len() as i64),
             desktop_display: (st.stops.len() >= 2).then_some(st.stop as i64 + 1),
             desktop_display_names: (st.stops.len() >= 2).then(|| st.stops.iter().map(|(_, n)| n.clone()).collect()),
+            recordings: Some(1),
         };
         protocol::message(kind::WINDOW_LIST, protocol::now(), false, &serde_json::to_vec(&list).unwrap())
     }
@@ -608,6 +609,9 @@ impl Server {
         });
 
         let mut stats_seen = 0u64;
+        // What its last kind 12 said of recording, and the notification saying so (Sill's RecordingNotice).
+        let mut recording = false;
+        let recording_note = crate::notify::Note::default();
         let mut input_noted = false;
         let mut last_keyframe_ask: Option<Instant> = None;
         let reason = loop {
@@ -703,8 +707,21 @@ impl Server {
                 }
                 kind::CLIENT_STATS => {
                     stats_seen += 1;
+                    let stats = serde_json::from_slice::<ClientStats>(&payload).ok();
+                    // shortcut: no 10 s spacing as Sill's log has; a device flipping it gets a line a second and one replaced notification.
+                    if let Some(s) = &stats
+                        && s.recording.unwrap_or(false) != recording {
+                        recording = !recording;
+                        let device = crate::door::clean(&s.device, "a device");
+                        println!("Recording: {device} {} recording the stream.", if recording { "started" } else { "stopped" });
+                        if recording {
+                            recording_note.show(&format!("{device} is recording"), "It saves what this machine shows in the stream.");
+                        } else {
+                            recording_note.close();
+                        }
+                    }
                     if stats_seen.is_multiple_of(2)
-                        && let Ok(s) = serde_json::from_slice::<ClientStats>(&payload) {
+                        && let Some(s) = stats {
                             let sound = match (s.audio_behind_ms, s.audio_late) {
                                 (Some(b), late) => format!(", sound {b} ms behind, {} late", late.unwrap_or(0)),
                                 (None, _) => String::new(),
@@ -744,6 +761,10 @@ impl Server {
                 _ => {} // kinds this host does not serve yet are skipped, as Sill's readers skip unknown kinds
             }
         };
+        if recording {
+            println!("Recording: client {id} left while recording the stream.");
+            recording_note.close();
+        }
         self.remove(id, reason);
     }
 

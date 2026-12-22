@@ -234,6 +234,9 @@ pub struct WindowList {
     pub desktop_display: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop_display_names: Option<Vec<String>>,
+    /// 1: a device's `ClientStats.recording` is shown here (a notification and the log).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recordings: Option<i64>,
 }
 
 /// `Viewport` (kind 9).
@@ -274,6 +277,8 @@ pub struct ClientStats {
     /// its packets that came too late to play.
     pub audio_behind_ms: Option<i64>,
     pub audio_late: Option<i64>,
+    /// It records the stream: true in every report while it does, left out otherwise. Display only.
+    pub recording: Option<bool>,
 }
 
 /// `Hello` (kind 23): every field optional.
@@ -372,12 +377,14 @@ mod tests {
             desktop_displays: None,
             desktop_display: None,
             desktop_display_names: None,
+            recordings: None,
         };
         let v: serde_json::Value = serde_json::to_value(&l).unwrap();
         assert_eq!(v, serde_json::json!({"macName":"linux","windows":[],"active":{"desktop":{}},"launchID":"L","protocol":1}));
         let v = serde_json::to_value(WindowList { clipboard: Some(1), ..l.clone() }).unwrap();
         assert_eq!(v["clipboard"], 1);
         assert_eq!(serde_json::to_value(WindowList { key_repeat: Some(1), ..l.clone() }).unwrap()["keyRepeat"], 1);
+        assert_eq!(serde_json::to_value(WindowList { recordings: Some(1), ..l.clone() }).unwrap()["recordings"], 1);
         let w = WindowInfo { id: 3, title: "t".into(), app_name: "a".into(), bundle_id: "b".into(), width: 1, height: 2 };
         assert_eq!(
             serde_json::to_value(&w).unwrap(),
@@ -395,6 +402,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.rtt_max_ms, Some(-1));
+        assert_eq!(s.recording, None);
+        let s: ClientStats = serde_json::from_str(r#"{"fps":60,"frameAgeMs":9,"rttMs":7,"device":"iPad","recording":true}"#).unwrap();
+        assert_eq!(s.recording, Some(true));
         let h: Hello = serde_json::from_str(r#"{"appVersion":"0.5.1","build":"4","protocol":1,"device":"iPad"}"#).unwrap();
         assert_eq!(h.device.as_deref(), Some("iPad"));
         let _: Hello = serde_json::from_str("{}").unwrap();
